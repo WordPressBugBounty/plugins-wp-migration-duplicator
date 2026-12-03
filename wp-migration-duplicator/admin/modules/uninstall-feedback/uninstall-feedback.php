@@ -93,11 +93,11 @@ class Wp_Migration_Duplicator_Uninstall_Feedback
     public function deactivate_scripts()
     {
         global $pagenow;
-        if('plugins.php' != $pagenow)
-        {
+        if ( 'plugins.php' !== $pagenow ) {
             return;
         }
-        $reasons = $this->get_uninstall_reasons();
+        $uninstall_nonce = wp_create_nonce( 'wtmigrator_uninstall_feedback' );
+        $reasons         = $this->get_uninstall_reasons();
         ?>
         <div class="<?php echo esc_attr($this->plugin_id);?>-modal" id="<?php echo esc_attr($this->plugin_id);?>-modal">
             <div class="<?php echo esc_attr($this->plugin_id);?>-modal-wrap">
@@ -174,7 +174,8 @@ class Wp_Migration_Duplicator_Uninstall_Feedback
         <script type="text/javascript">
             (function ($) {
                 $(function () {
-                    var plugin_id='<?php echo esc_attr($this->plugin_id);?>';
+                    var plugin_id = '<?php echo esc_js( $this->plugin_id ); ?>';
+                    var uninstall_nonce = '<?php echo esc_js( $uninstall_nonce ); ?>';
                     var modal = $('#'+plugin_id+'-modal');
                     var deactivateLink = '';
                     $('a.'+plugin_id+'-deactivate-link').click(function (e) {
@@ -232,7 +233,8 @@ class Wp_Migration_Duplicator_Uninstall_Feedback
                             url: ajaxurl,
                             type: 'POST',
                             data: {
-                                action: plugin_id+'_submit_uninstall_reason',
+                                action: plugin_id + '_submit_uninstall_reason',
+                                _wpnonce: uninstall_nonce,
                                 reason_id: (0 === $radio.length) ? 'none' : $radio.val(),
                                 reason_info: (0 !== $input.length) ? $input.val().trim() : ''
                             },
@@ -254,19 +256,24 @@ class Wp_Migration_Duplicator_Uninstall_Feedback
     public function send_uninstall_reason()
     {
         global $wpdb;
-        if (!isset($_POST['reason_id'])) { // phpcs:ignore WordPress.Security.NonceVerification.Missing
+
+        $nonce = isset( $_REQUEST['_wpnonce'] ) ? sanitize_text_field( wp_unslash( $_REQUEST['_wpnonce'] ) ) : '';
+        if ( ! wp_verify_nonce( $nonce, 'wtmigrator_uninstall_feedback' ) || ! current_user_can( 'activate_plugins' ) ) {
+            wp_send_json_error( null, 403 );
+        }
+
+        if ( ! isset( $_POST['reason_id'] ) ) {
             wp_send_json_error();
         }
-        //$current_user = wp_get_current_user();
         // Sending uninstall feedback data to webtoffe server.
         $data = array(
-            'reason_id' => isset($_POST['reason_id']) ? sanitize_text_field(wp_unslash($_POST['reason_id'])) : '', // phpcs:ignore WordPress.Security.NonceVerification.Missing
+            'reason_id' => isset( $_POST['reason_id'] ) ? sanitize_text_field( wp_unslash( $_POST['reason_id'] ) ) : '',
             'plugin' =>$this->plugin_id,
             'auth' =>$this->auth_key,
             'date' => gmdate("M d, Y h:i:s A"),
             'url' => '',
             'user_email' => '',
-            'reason_info' => isset($_REQUEST['reason_info']) ? trim(stripslashes(sanitize_text_field(wp_unslash($_REQUEST['reason_info'])))) : '', // phpcs:ignore WordPress.Security.NonceVerification.Recommended
+            'reason_info' => isset( $_REQUEST['reason_info'] ) ? trim( stripslashes( sanitize_text_field( wp_unslash( $_REQUEST['reason_info'] ) ) ) ) : '',
             'software' => isset($_SERVER['SERVER_SOFTWARE']) ? sanitize_text_field( wp_unslash($_SERVER['SERVER_SOFTWARE'])) : '', // phpcs:ignore WordPress.Security.NonceVerification.Missing
             'php_version' => phpversion(),
             'mysql_version' => $wpdb->db_version(),

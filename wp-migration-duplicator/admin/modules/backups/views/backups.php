@@ -183,6 +183,7 @@ $reasons = array(
     a.dont-bother-me{ color:#939697; text-decoration-color:#d0d3d5; float:right; margin-top:7px; }
     .reasons li{ padding-top:5px; }
 </style>
+<?php $wt_mgdp_feature_nonce = wp_create_nonce( WT_MGDP_POST_TYPE . '_backups' ); ?>
 <script type="text/javascript">
     (function ($) {
         $(function () {
@@ -216,6 +217,7 @@ $reasons = array(
                     type: 'POST',
                     data: {
                         action: 'wt-mgdp_submit_feature',
+                        _wpnonce: '<?php echo esc_js( $wt_mgdp_feature_nonce ); ?>',
                         reason_id: reason_id,
                         reason_info: reason_info
                     },

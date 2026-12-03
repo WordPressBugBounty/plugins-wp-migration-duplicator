@@ -3,9 +3,9 @@ Contributors: webtoffee
 Donate link: https://www.webtoffee.com/plugins
 Tags:  wordpress backup, wordpress restore, wordpress migration, database restore, cloud backup
 Requires at least: 3.3
-Tested up to: 7.1
+Tested up to: 7.2
 Requires PHP: 5.6
-Stable tag: 1.6.2
+Stable tag: 1.6.3
 License: GPLv3
 License URI: https://www.gnu.org/licenses/gpl-3.0.html
 
@@ -118,12 +118,14 @@ Yes. You can migrate your WordPress site between any hosts with the plugin.
 
 == Changelog ==
 
-= 1.6.2 2026-10-05 =
-* [Security] - SQL injection vulnerability fix. Hardened user profile biography handling. Credit: zickzick2 via Wordfence.
+= 1.6.3 2026-12-02 =
+* [Security] - Vulnerability fix. Hardened backup import validation and added permission checks to AJAX actions. Credit: Priyanshu Kumar Thakur (Gravion).
+* [Compatibility] - Tested OK with WordPress 7.2-RC3
 
 [See changelog for all versions](https://plugins.svn.wordpress.org/wp-migration-duplicator/trunk/changelog.txt)
 
 == Upgrade notice ==
 
-= 1.6.2 =
-* [Security] - SQL injection vulnerability fix. Hardened user profile biography handling. Credit: zickzick2 via Wordfence.
+= 1.6.3 =
+* [Security] - Vulnerability fix. Hardened backup import validation and added permission checks to AJAX actions. Credit: Priyanshu Kumar Thakur (Gravion).
+* [Compatibility] - Tested OK with WordPress 7.2-RC3

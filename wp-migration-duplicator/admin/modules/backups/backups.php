@@ -162,20 +162,26 @@ class Wp_Migration_Duplicator_Backups
         {
             global $wpdb;
 
-            if(!isset($_POST['reason_id'])) // phpcs:ignore WordPress.Security.NonceVerification.Missing
-            {
+            // Nonce + capability are verified via check_write_access() below;
+            // PHPCS can't see through the helper call so the $_REQUEST/$_POST
+            // reads further down still trip NonceVerification sniffs.
+            if ( ! Wp_Migration_Duplicator_Security_Helper::check_write_access( WT_MGDP_POST_TYPE, $this->module_id ) ) {
+                wp_send_json_error( null, 403 );
+            }
+
+            if ( ! isset( $_POST['reason_id'] ) ) { // phpcs:ignore WordPress.Security.NonceVerification.Missing -- Nonce verified above via Security_Helper::check_write_access().
                 wp_send_json_error();
             }
 			// Sending feature request data to webtoffe server.
             $data = array(
-                'reason_id' => isset($_POST['reason_id']) ? sanitize_text_field(wp_unslash($_POST['reason_id'])) : '', // phpcs:ignore WordPress.Security.NonceVerification.Missing
+                'reason_id' => isset( $_POST['reason_id'] ) ? sanitize_text_field( wp_unslash( $_POST['reason_id'] ) ) : '', // phpcs:ignore WordPress.Security.NonceVerification.Missing -- Nonce verified above via Security_Helper::check_write_access().
                 'plugin' =>$this->plugin_id,
                 'auth' =>$this->auth_key,
                 'date' => gmdate("M d, Y h:i:s A"),
                 'url' => '',
                 'user_email' => '',
-                'reason_info' => isset($_REQUEST['reason_info']) ? trim(stripslashes(sanitize_text_field(wp_unslash($_REQUEST['reason_info'])))) : '', // phpcs:ignore WordPress.Security.NonceVerification.Recommended
-                'software' => isset($_SERVER['SERVER_SOFTWARE']) ? sanitize_text_field( wp_unslash($_SERVER['SERVER_SOFTWARE'])) : '', // phpcs:ignore WordPress.Security.NonceVerification.Missing
+                'reason_info' => isset( $_REQUEST['reason_info'] ) ? trim( stripslashes( sanitize_text_field( wp_unslash( $_REQUEST['reason_info'] ) ) ) ) : '', // phpcs:ignore WordPress.Security.NonceVerification.Recommended -- Nonce verified above via Security_Helper::check_write_access().
+                'software' => isset( $_SERVER['SERVER_SOFTWARE'] ) ? sanitize_text_field( wp_unslash( $_SERVER['SERVER_SOFTWARE'] ) ) : '', // phpcs:ignore WordPress.Security.NonceVerification.Missing -- Nonce verified above via Security_Helper::check_write_access().
                 'php_version' => phpversion(),
                 'mysql_version' => $wpdb->db_version(),
                 'wp_version' => get_bloginfo('version'),

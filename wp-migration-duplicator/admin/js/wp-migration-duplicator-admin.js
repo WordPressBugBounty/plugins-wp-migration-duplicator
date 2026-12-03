@@ -62,6 +62,7 @@
                         var ajx_dta = {};
                         ajx_dta['settings_data'] = {};
                         ajx_dta['action'] = 'mgdp_plugin_file_tree';
+                        ajx_dta['_wpnonce'] = wtMigratorObject.nonce;
                         jQuery.ajax({
                             url: wtMigratorObject.ajax_url,
                             type: 'POST',

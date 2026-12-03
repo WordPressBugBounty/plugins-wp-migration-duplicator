@@ -1,5 +1,9 @@
 == Changelog ==
 
+= 1.6.3 2026-12-02 =
+* [Security] - Vulnerability fix. Hardened backup import validation and added permission checks to AJAX actions. Credit: Priyanshu Kumar Thakur (Gravion).
+* [Compatibility] - Tested OK with WordPress 7.2-RC3
+
 = 1.6.2  2026-11-05 =
 * [Security] - SQL injection vulnerability fix. Hardened user profile biography handling. Credit: zickzick2 via Wordfence.
 

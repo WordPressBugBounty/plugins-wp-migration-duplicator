@@ -1295,7 +1295,19 @@ class Wp_Migration_Duplicator_Export
 	*
 	*/
 	public function mgdp_get_file_size()
-	{     
+	{
+            // Nonce + capability check. The export UI (export module main.js)
+            // already sends _wpnonce = wp_create_nonce( $this->module_id ) as
+            // nonces.main, so legitimate admin requests are unaffected. Without
+            // this, any logged-in user could recursively walk all of wp-content
+            // per request (DoS), probe sizes outside wp-content via exclude[]=../..,
+            // and learn the DB size (WPPS-581, same class as item 2 of the ticket).
+            // Same check as this module's ajax_main(): manage_options unless the
+            // plugin's role-access filter grants more roles.
+            if ( ! Wp_Migration_Duplicator_Security_Helper::check_write_access( WT_MGDP_POST_TYPE, $this->module_id ) ) {
+                wp_send_json_error( null, 403 );
+            }
+
             $content_dir_size = self::wt_gets_size(WP_CONTENT_DIR);
             $total_size=0;
                 $to_exclude_items	=	$this->get_exclude_items();

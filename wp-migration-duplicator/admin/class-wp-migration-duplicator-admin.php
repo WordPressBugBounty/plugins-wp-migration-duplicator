@@ -467,7 +467,19 @@ class Wp_Migration_Duplicator_Admin
 	}
         
         public function wp_mgdp_populate_feedback() {
-            
+
+            // Nonce + capability check. The admin "contact support" form (admin.js)
+            // already sends _wpnonce = wp_create_nonce( WT_MGDP_PLUGIN_FILENAME )
+            // via wtMigratorObject.nonce, so legitimate admin submissions are
+            // unaffected. Without this, any logged-in user (e.g. a Subscriber)
+            // could mail support@webtoffee.com with an arbitrary attachment by ID
+            // (WPPS-581, same class as the feedback AJAX issues). Same check as the
+            // other handlers in this class: manage_options unless the plugin's
+            // role-access filter grants more roles.
+            if ( ! Wp_Migration_Duplicator_Security_Helper::check_write_access( WT_MGDP_PLUGIN_FILENAME, WT_MGDP_PLUGIN_FILENAME ) ) {
+                wp_send_json_error( null, 403 );
+            }
+
             $email = 'support@webtoffee.com';
             $subject = 'WebToffee WP Backup and Migration (Basic) - customer issue';
             $message = 'Customer Email :'. $_POST['email'].' - Issue explanation :'.sanitize_text_field($_POST['message']); // phpcs:ignore WordPress.Security.NonceVerification.Missing, WordPress.Security.ValidatedSanitizedInput.InputNotSanitized, WordPress.Security.ValidatedSanitizedInput.MissingUnslash, WordPress.Security.ValidatedSanitizedInput.InputNotValidated
@@ -480,6 +492,12 @@ class Wp_Migration_Duplicator_Admin
         }
         
                 public function mgdp_plugin_file_tree() {
+                                  // Nonce + capability check (WPPS-581 review): without it any
+                                  // logged-in user could read the scheduled-backup exclude list.
+                                  // admin.js sends wtMigratorObject.nonce with this request.
+                                  if ( ! Wp_Migration_Duplicator_Security_Helper::check_write_access( WT_MGDP_PLUGIN_FILENAME, WT_MGDP_PLUGIN_FILENAME ) ) {
+                                      wp_send_json_error( null, 403 );
+                                  }
                                   $cron_settings = get_option('wt_mgdp_cron_settings', null);
                                    $ftree_data =  !empty($cron_settings)&& isset($cron_settings['data'])&& !empty($cron_settings['data'])? unserialize($cron_settings['data']):'';
                                     if($ftree_data && isset($ftree_data['exclude'])&& !empty($ftree_data['exclude'])){
@@ -501,7 +519,7 @@ class Wp_Migration_Duplicator_Admin
 		if (isset($_GET['wt_mgdp_download'])) { // phpcs:ignore WordPress.Security.NonceVerification.Recommended
 			if (Wp_Migration_Duplicator_Security_Helper::check_write_access(WT_MGDP_POST_TYPE)) { /* check nonce and role */ 
 				$file_name = (isset($_GET['file']) ? sanitize_text_field($_GET['file']) : ''); // phpcs:ignore WordPress.Security.NonceVerification.Recommended, WordPress.Security.ValidatedSanitizedInput.InputNotSanitized, WordPress.Security.ValidatedSanitizedInput.MissingUnslash, WordPress.Security.ValidatedSanitizedInput.InputNotValidated
-				if ($file_name != "") {
+				if ($file_name != "" && !self::has_parent_dir_segment($file_name)) { /* no ../ traversal out of the backup directory */
 					$file_arr = explode(".", $file_name);
 					$file_ext = end($file_arr);
 					if ($file_ext == 'zip') /* only zip files */ {
@@ -566,7 +584,7 @@ class Wp_Migration_Duplicator_Admin
 		{ 
 			if (Wp_Migration_Duplicator_Security_Helper::check_write_access(WT_MGDP_POST_TYPE)) { /* check nonce and role */ 
 				$file_name=(isset($_GET['file']) ? sanitize_text_field($_GET['file']) : ''); // phpcs:ignore WordPress.Security.NonceVerification.Recommended, WordPress.Security.ValidatedSanitizedInput.InputNotSanitized, WordPress.Security.ValidatedSanitizedInput.MissingUnslash, WordPress.Security.ValidatedSanitizedInput.InputNotValidated
-				if($file_name!="")
+				if($file_name!="" && !self::has_parent_dir_segment($file_name)) /* no ../ traversal out of the logs directory */
 				{
 					$file_arr=explode(".", $file_name);
 					$file_ext=end($file_arr);
@@ -612,7 +630,7 @@ class Wp_Migration_Duplicator_Admin
 		{
 			if (Wp_Migration_Duplicator_Security_Helper::check_write_access(WT_MGDP_POST_TYPE)) { /* check nonce and role */ 
 				$log_file_name=(isset($_GET['file']) ? sanitize_text_field($_GET['file']) : ''); // phpcs:ignore WordPress.Security.NonceVerification.Recommended, WordPress.Security.ValidatedSanitizedInput.InputNotSanitized, WordPress.Security.ValidatedSanitizedInput.MissingUnslash, WordPress.Security.ValidatedSanitizedInput.InputNotValidated
-				if($log_file_name!="")
+				if($log_file_name!="" && !self::has_parent_dir_segment($log_file_name)) /* no ../ traversal out of the logs directory */
 				{
 					$ext_arr=explode(".", $log_file_name);
 					$ext=end($ext_arr);
@@ -628,6 +646,22 @@ class Wp_Migration_Duplicator_Admin
 			}
                         wp_redirect(admin_url('admin.php?page=wp-migration-duplicator-log'));
 		}
+	}
+
+	/**
+	 *  	Whether a requested file name contains a ".." path segment.
+	 *
+	 *	The download / log handlers append the requested name to the backup or
+	 *	logs directory, so "../../x.zip" would reach files outside it (WPPS-581
+	 *	review). Only whole ".." segments are refused, so every name the plugin
+	 *	itself generates (including a custom backup name) keeps working.
+	 *
+	 *	@param string $name Requested file name.
+	 *	@return bool True if the name contains a ".." segment.
+	 */
+	private static function has_parent_dir_segment($name)
+	{
+		return (bool) preg_match('#(?:^|[\\\\/])\.\.(?:[\\\\/]|$)#', $name);
 	}
 
 	/**

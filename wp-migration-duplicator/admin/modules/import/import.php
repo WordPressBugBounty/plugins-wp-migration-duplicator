@@ -323,11 +323,6 @@ class Wp_Migration_Duplicator_Import
 
                         // Add this line to the current segment
                         $templine .= $line;
-                        if (!empty($find) && !empty($replace)) {
-                            $templine = $this->webtoffee_serialize($find, $replace, $templine);
-                        } else {
-                            $templine = str_replace('wt_webtoffee_', $wpdb->prefix, $templine);
-                        }
                         if ($mysql_version >= 5.5) {
                             $templine = str_replace('utf8mb4_unicode_520_ci', 'utf8mb4_unicode_ci', $templine);
                         }
@@ -338,11 +333,22 @@ class Wp_Migration_Duplicator_Import
                                 $templine = str_replace(',;/*END*/', ';/*END*/', $templine);
                             }
                             $templine = trim($templine);
-                            // Refuse to execute if buffer has an unmatched double-quote (mid-string injection guard).
-                            $unescaped_check = str_replace( '\\"', '', $templine );
-                            if ( 0 !== substr_count( $unescaped_check, '"' ) % 2 ) {
+                            // Apply find/replace on the complete statement so that
+                            // serialized column values get length-safe replacement (IS-1085).
+                            if (!empty($find) && !empty($replace)) {
+                                $templine = $this->replace_in_sql_statement($find, $replace, $templine);
+                            } else {
+                                $templine = str_replace('wt_webtoffee_', $wpdb->prefix, $templine);
+                            }
+                            // Validate the statement against the allowlist before execution.
+                            $stmt_for_validation = preg_replace( '/\s*;\/\*END\*\/\s*$/', '', $templine );
+                            $validation = $this->is_safe_backup_statement( $stmt_for_validation );
+                            if ( ! $validation['safe'] ) {
                                 $error_count++;
-                                Webtoffe_logger::write_log( 'Import', 'Skipped query with unmatched quote in ' . $filename );
+                                Webtoffe_logger::write_log(
+                                    'Import',
+                                    'Rejected statement [' . $validation['reason'] . ']: ' . substr( $templine, 0, 80 ) . ' in ' . $filename
+                                );
                                 $templine = '';
                                 continue;
                             }
@@ -414,6 +420,622 @@ class Wp_Migration_Duplicator_Import
         return $out;
     }
 
+
+    /**
+     * Validate a SQL statement against the strict allowlist before execution.
+     *
+     * Accepts only the statement types that the plugin's own export writes
+     * (export.php:921–967). Anything else — including dangerous statements
+     * and all statement types not in the allowlist — is rejected.
+     *
+     * @param string $stmt Statement with the dump delimiter already stripped.
+     * @return array { safe: bool, reason: string }
+     */
+    private function is_safe_backup_statement( $stmt ) {
+        $stmt = $this->strip_leading_sql_comments( $stmt );
+        $stmt = ltrim( $stmt );
+
+        // ── Exact-match allowlist ──────────────────────────────────────────
+        // These are verbatim strings the exporter writes (export.php:921).
+        // Any trailing content after the match (beyond optional whitespace or
+        // a bare semicolon) is treated as an injection attempt.
+        $exact_allowed = array(
+            'SET SQL_MODE = "NO_AUTO_VALUE_ON_ZERO"',
+            'SET time_zone = "+00:00"',
+            '/*!40101 SET @OLD_CHARACTER_SET_CLIENT=@@CHARACTER_SET_CLIENT */',
+            '/*!40101 SET @OLD_CHARACTER_SET_RESULTS=@@CHARACTER_SET_RESULTS */',
+            '/*!40101 SET @OLD_COLLATION_CONNECTION=@@COLLATION_CONNECTION */',
+            '/*!40101 SET NAMES utf8 */',
+        );
+        foreach ( $exact_allowed as $allowed ) {
+            if ( 0 === strpos( $stmt, $allowed ) ) {
+                $remainder = ltrim( substr( $stmt, strlen( $allowed ) ) );
+                if ( '' === $remainder || ';' === $remainder ) {
+                    return array( 'safe' => true, 'reason' => '' );
+                }
+                return array( 'safe' => false, 'reason' => 'Trailing content after exact-match statement' );
+            }
+        }
+
+        // ── DROP TABLE IF EXISTS `table` ───────────────────────────────────
+        if ( preg_match( '/^DROP TABLE IF EXISTS\s+`([^`]+)`\s*;?\s*$/i', $stmt, $m ) ) {
+            $table = $m[1];
+            if ( false !== strpos( $table, '.' ) || false !== strpos( $table, ',' ) ) {
+                return array( 'safe' => false, 'reason' => 'DROP TABLE: multi-table or database-qualified identifier' );
+            }
+            return array( 'safe' => true, 'reason' => '' );
+        }
+
+        // ── CREATE TABLE `table` (...) ─────────────────────────────────────
+        // Note: CREATE VIEW is intentionally NOT allowlisted. The exporter runs
+        // SHOW CREATE TABLE over SHOW TABLES, which includes database views, so a
+        // backup taken from a site that uses DB views will contain CREATE ... VIEW
+        // ... AS SELECT ... statements; those are rejected here and skipped on
+        // restore. This is a known, accepted limitation — WP/WC core create no
+        // views, and safely allowlisting a VIEW's arbitrary AS SELECT body is not
+        // worth the added attack surface for a CVE fix (WPPS-581). Revisit with a
+        // dedicated validated branch only if a customer needs view restoration.
+        if ( preg_match( '/^CREATE TABLE\s+(?:IF NOT EXISTS\s+)?`([^`]+)`\s*\(/i', $stmt, $m ) ) {
+            if ( false !== strpos( $m[1], '.' ) ) {
+                return array( 'safe' => false, 'reason' => 'CREATE TABLE: database-qualified identifier' );
+            }
+            // Generic token scan over the whole statement (column list + partition
+            // clause): catches an un-backticked SELECT / LOAD_FILE / INTO OUTFILE /
+            // DATA DIRECTORY and the "... TABLE orig" copy bypass.
+            $scan = $this->scan_statement_body( $stmt );
+            if ( ! $scan['safe'] ) {
+                return $scan;
+            }
+            // Structural check of the table-options tail (everything after the
+            // column-definition list). scan_statement_body() drops backtick
+            // contents, so it cannot see `load_file`(...) / `sleep`(...) and has no
+            // engine allowlist; the tail check closes CREATE TABLE ... VALUES(...)
+            // and ENGINE=MERGE UNION=(...) cross-database reads (WPPS-581).
+            return $this->validate_create_table_tail( $stmt );
+        }
+
+        // ── INSERT INTO `table` VALUES (...) ──────────────────────────────
+        if ( preg_match( '/^INSERT INTO\s+`([^`]+)`\s+VALUES\s*\(/i', $stmt, $m ) ) {
+            if ( false !== strpos( $m[1], '.' ) ) {
+                return array( 'safe' => false, 'reason' => 'INSERT INTO: database-qualified identifier' );
+            }
+            $scan = $this->scan_statement_body( $stmt );
+            if ( ! $scan['safe'] ) {
+                return $scan;
+            }
+            return $this->validate_insert_values( $stmt );
+        }
+
+        return array( 'safe' => false, 'reason' => 'Statement type not in allowlist' );
+    }
+
+    /**
+     * Strip leading single-line (-- ...) SQL comments only.
+     *
+     * Leading BLOCK comments are deliberately NOT stripped. Stripping them would
+     * make the validator inspect a different string than MySQL/MariaDB executes:
+     * line 354 runs the original $templine, and MariaDB executes an executable
+     * comment like /*M!100000 ... *\/ (and all engines execute /*!NNNNN ... *\/ ).
+     * An earlier version stripped any /* not followed by '!' as a plain comment,
+     * which let a leading /*M! ... *\/ payload hide a malicious INTO OUTFILE from
+     * the validator while MariaDB still ran it (WPPS-581). We now leave every
+     * leading /* in place:
+     *   - the six exact-allowlisted /*!40101 ... *\/ statements still match in
+     *     is_safe_backup_statement() via strpos at offset 0 (no stripping needed);
+     *   - any other statement beginning with /* (plain, /*M!, /*!NNNNN with a body,
+     *     etc.) fails every allowlist pattern and is rejected.
+     * The import loop (line 321) already skips standalone -- comment lines, but a
+     * -- comment can still lead an accumulated multi-line $templine, so we keep the
+     * -- strip: MySQL ignores the rest of that line too, so the views stay in sync.
+     *
+     * @param string $stmt Raw statement text.
+     * @return string Statement with leading single-line comments removed.
+     */
+    private function strip_leading_sql_comments( $stmt ) {
+        $stmt    = ltrim( $stmt );
+        $changed = true;
+        while ( $changed ) {
+            $changed = false;
+            if ( '--' === substr( $stmt, 0, 2 ) ) {
+                $nl   = strpos( $stmt, "\n" );
+                $stmt = ( false === $nl ) ? '' : ltrim( substr( $stmt, $nl + 1 ) );
+                $changed = true;
+            }
+        }
+        return $stmt;
+    }
+
+    /**
+     * Walk a SQL statement tracking quote state and reject any dangerous token
+     * or MySQL comment construct that appears outside a quoted literal.
+     *
+     * Rejects #, --, and non-conditional block comments outright (the plugin's
+     * own export never emits them). Conditional version comments ( /*!NNNNN ... *\/ )
+     * are walked in-line using the same quote-tracking loop so that their
+     * interior is subject to all the same checks — a *\/ inside a quoted
+     * string inside a version comment does NOT close it, and TABLE / SELECT /
+     * LOAD_FILE / stray-semicolon rules apply uniformly. This keeps partitioned
+     * tables and MySQL 8.0.30+ invisible columns importable while closing the
+     * version-comment bypasses.
+     *
+     * At end of statement, an unclosed quoted string or unclosed version
+     * comment is rejected.
+     *
+     * Also rejected (WPPS-581 review): parentheses that don't balance inside a
+     * version comment, more ")" than "(", and a backticked name used as a
+     * function call (`load_file`(...)) anywhere SHOW CREATE TABLE wouldn't
+     * print one.
+     *
+     * @param string $stmt Statement with the dump delimiter already stripped.
+     * @return array { safe: bool, reason: string }
+     */
+    private function scan_statement_body( $stmt ) {
+        $len                = strlen( $stmt );
+        $state              = 'none'; // none | single | double | backtick
+        $in_version_comment = false;
+        // Where MySQL would close the active version comment — the first raw */ after the
+        // opener, ignoring quotes and backslash escapes. Set when a version comment opens;
+        // on close, must equal $i or the scanner's and MySQL's views of the boundary disagree
+        // (the per-character */ checks miss \*/ because the backslash-escape consumes the *).
+        $vc_raw_end         = -1;
+        // Paren depth outside quotes, and the depth when the active version comment opened.
+        // A version comment's parens must balance inside that comment: MySQL skips the body
+        // when its version is newer than the server, so an unbalanced ( or ) there would make
+        // matching_paren() (which counts them) and the server disagree about where the
+        // column list ends — e.g. (`c` longtext /*!99999 ( */ ) VALUES ROW(...) /*!99999 ) */.
+        $depth              = 0;
+        $vc_entry_depth     = 0;
+        // Offset in $unquoted where the current top-level (depth 1) list item starts.
+        $item_start         = 0;
+        // True while the last significant token was a backticked identifier, so a "(" now
+        // would make it a function call. $bt_at_vc_open keeps the value from before the
+        // active version comment: the server may skip that comment, so on close the two
+        // possible views are OR-ed together.
+        $bt_pending         = false;
+        $bt_at_vc_open      = false;
+        $unquoted           = '';
+        $i                  = 0;
+        while ( $i < $len ) {
+            $ch = $stmt[ $i ];
+            if ( 'none' === $state ) {
+                // Close the active version comment on a bare */ (outside quotes).
+                if ( $in_version_comment && '*' === $ch && $i + 1 < $len && '/' === $stmt[ $i + 1 ] ) {
+                    if ( $i !== $vc_raw_end ) {
+                        return array( 'safe' => false, 'reason' => 'Comment terminator inside quoted string in version comment' );
+                    }
+                    if ( $depth !== $vc_entry_depth ) {
+                        return array( 'safe' => false, 'reason' => 'Unbalanced parentheses inside version comment' );
+                    }
+                    $bt_pending         = ( $bt_pending || $bt_at_vc_open );
+                    $in_version_comment = false;
+                    $i += 2;
+                    continue;
+                }
+                // Stray */ with no comment open — MySQL raises a syntax error; we reject for clarity.
+                if ( ! $in_version_comment && '*' === $ch && $i + 1 < $len && '/' === $stmt[ $i + 1 ] ) {
+                    return array( 'safe' => false, 'reason' => 'Stray comment terminator' );
+                }
+                // # line comment — reject (not in our export output; also catches # inside a version comment).
+                if ( '#' === $ch ) {
+                    return array( 'safe' => false, 'reason' => 'MySQL # comment outside quoted string' );
+                }
+                // -- line comment (MySQL requires whitespace/EOF after the dashes).
+                if ( '-' === $ch && $i + 1 < $len && '-' === $stmt[ $i + 1 ] ) {
+                    $after = $i + 2 < $len ? $stmt[ $i + 2 ] : "\n";
+                    if ( ' ' === $after || "\t" === $after || "\n" === $after || "\r" === $after ) {
+                        return array( 'safe' => false, 'reason' => 'MySQL -- comment outside quoted string' );
+                    }
+                }
+                // Block comment opener — conditional /*!NNNNN is entered inline; plain /* ... */ is rejected,
+                // with a narrow exception for MariaDB's old-temporal marker ( /* mariadb-5.3 *\/ ).
+                if ( '/' === $ch && $i + 1 < $len && '*' === $stmt[ $i + 1 ] ) {
+                    // MariaDB prints this marker for old-format temporal columns when show_old_temporals is on.
+                    // Nothing executable inside — allow exactly this string and advance.
+                    if ( '/* mariadb-5.3 */' === substr( $stmt, $i, 17 ) ) {
+                        $i += 17;
+                        continue;
+                    }
+                    $is_conditional = ( $i + 2 < $len && '!' === $stmt[ $i + 2 ] );
+                    if ( ! $is_conditional ) {
+                        return array( 'safe' => false, 'reason' => 'MySQL block comment outside quoted string' );
+                    }
+                    if ( $in_version_comment ) {
+                        return array( 'safe' => false, 'reason' => 'Nested version comment' );
+                    }
+                    // Advance past "/*!" and the version digits (plus one optional whitespace).
+                    // Range comparison avoids the ctype extension (not available on all minimal hosts).
+                    $j = $i + 3;
+                    while ( $j < $len && $stmt[ $j ] >= '0' && $stmt[ $j ] <= '9' ) {
+                        $j++;
+                    }
+                    if ( $j < $len && ( ' ' === $stmt[ $j ] || "\t" === $stmt[ $j ] ) ) {
+                        $j++;
+                    }
+                    // Record where MySQL would end this comment — the first raw */ after the
+                    // opener. MySQL's skip ignores quotes and backslashes, so plain strpos
+                    // matches its behaviour. On close we require $i to land here exactly; any
+                    // mismatch means a */ was hidden inside quoted content (e.g. '\*/') and
+                    // our scanner and MySQL disagree about the boundary.
+                    $vc_raw_end = strpos( $stmt, '*/', $j );
+                    if ( false === $vc_raw_end ) {
+                        return array( 'safe' => false, 'reason' => 'Unclosed version comment at end of statement' );
+                    }
+                    $in_version_comment = true;
+                    $vc_entry_depth     = $depth;
+                    $bt_at_vc_open      = $bt_pending;
+                    $i                  = $j;
+                    continue;
+                }
+                if ( '"' === $ch ) {
+                    $state      = 'double';
+                    $bt_pending = false;
+                } elseif ( "'" === $ch ) {
+                    $state      = 'single';
+                    $bt_pending = false;
+                } elseif ( '`' === $ch ) {
+                    $state      = 'backtick';
+                    $bt_pending = false;
+                } elseif ( ';' === $ch ) {
+                    return array( 'safe' => false, 'reason' => 'Stray semicolon outside quoted string (possible stacked statement)' );
+                } else {
+                    if ( '(' === $ch ) {
+                        // A backticked name followed by "(" is a function call to the server
+                        // (`load_file`('/etc/passwd'), `sleep`(5)), but this scanner drops
+                        // backtick contents, so check_dangerous_tokens() never sees the name.
+                        // SHOW CREATE TABLE never quotes function names, so only allow the
+                        // shapes it prints: the name after CREATE TABLE / KEY / INDEX /
+                        // REFERENCES, and an index prefix length like `post_name`(191) inside
+                        // an index definition.
+                        if ( $bt_pending ) {
+                            $is_name_position = (bool) preg_match( '/(?:\bKEY|\bINDEX|\bREFERENCES(?:\s*\.)?|^CREATE\s+TABLE(?:\s+IF\s+NOT\s+EXISTS)?)\s*$/i', $unquoted );
+                            $item_text        = ltrim( (string) substr( $unquoted, $item_start ) );
+                            $in_key_item      = (bool) preg_match( '/^(?:(?:PRIMARY|UNIQUE|FULLTEXT|SPATIAL)\s+)?(?:KEY|INDEX)\b|^UNIQUE\b/i', $item_text );
+                            $is_prefix_len    = $in_key_item && (bool) preg_match( '/\G\(\s*\d+\s*\)/', $stmt, $pm, 0, $i );
+                            if ( ! $is_name_position && ! $is_prefix_len ) {
+                                return array( 'safe' => false, 'reason' => 'Backtick-quoted function call' );
+                            }
+                        }
+                        $depth++;
+                        if ( 1 === $depth ) {
+                            $item_start = strlen( $unquoted ) + 1;
+                        }
+                    } elseif ( ')' === $ch ) {
+                        $depth--;
+                        if ( $depth < 0 || ( $in_version_comment && $depth < $vc_entry_depth ) ) {
+                            return array( 'safe' => false, 'reason' => 'Unbalanced parentheses' );
+                        }
+                    } elseif ( ',' === $ch && 1 === $depth ) {
+                        $item_start = strlen( $unquoted ) + 1;
+                    }
+                    // Whitespace (as MySQL defines it) keeps a pending backticked name live.
+                    if ( false === strpos( " \t\n\r\x0B\x0C", $ch ) ) {
+                        $bt_pending = false;
+                    }
+                    $unquoted .= $ch;
+                }
+            } elseif ( 'double' === $state ) {
+                // LOAD-BEARING STOP LIST — any character the rules below check for inside
+                // a double-quoted string MUST be in this list, or strcspn() will skip over
+                // it and the corresponding bypass comes back. Today the rules check: the
+                // closing ", the backslash escape, and (inside a version comment) * so the
+                // */ comment-terminator check fires. Keep the /*!99999 ' */ regression tests
+                // in the plan if you add a new rule here.
+                $skip = strcspn( $stmt, $in_version_comment ? "\"\\*" : "\"\\", $i );
+                if ( $skip > 0 ) {
+                    $i += $skip;
+                    continue;
+                }
+                // MySQL ends a version comment at the first */ even inside a quoted string.
+                // Reject so the scanner's view of the comment boundary matches MySQL's.
+                // Check runs BEFORE the backslash skip because MySQL ignores backslashes in this path.
+                if ( $in_version_comment && '*' === $ch && $i + 1 < $len && '/' === $stmt[ $i + 1 ] ) {
+                    return array( 'safe' => false, 'reason' => 'Comment terminator inside quoted string in version comment' );
+                }
+                if ( '\\' === $ch ) {
+                    $i++; // skip escaped character
+                } elseif ( '"' === $ch ) {
+                    $state = 'none';
+                }
+            } elseif ( 'single' === $state ) {
+                // See LOAD-BEARING STOP LIST comment on the 'double' branch above.
+                $skip = strcspn( $stmt, $in_version_comment ? "'\\*" : "'\\", $i );
+                if ( $skip > 0 ) {
+                    $i += $skip;
+                    continue;
+                }
+                if ( $in_version_comment && '*' === $ch && $i + 1 < $len && '/' === $stmt[ $i + 1 ] ) {
+                    return array( 'safe' => false, 'reason' => 'Comment terminator inside quoted string in version comment' );
+                }
+                if ( '\\' === $ch ) {
+                    $i++;
+                } elseif ( "'" === $ch ) {
+                    $state = 'none';
+                }
+            } elseif ( 'backtick' === $state ) {
+                // See LOAD-BEARING STOP LIST comment on the 'double' branch above.
+                // Backtick identifiers don't honour backslash escapes in MySQL.
+                $skip = strcspn( $stmt, $in_version_comment ? '`*' : '`', $i );
+                if ( $skip > 0 ) {
+                    $i += $skip;
+                    continue;
+                }
+                if ( $in_version_comment && '*' === $ch && $i + 1 < $len && '/' === $stmt[ $i + 1 ] ) {
+                    return array( 'safe' => false, 'reason' => 'Comment terminator inside identifier in version comment' );
+                }
+                if ( '`' === $ch ) {
+                    $state      = 'none';
+                    $bt_pending = true;
+                }
+            }
+            $i++;
+        }
+
+        if ( 'none' !== $state ) {
+            return array( 'safe' => false, 'reason' => 'Unclosed quoted string at end of statement' );
+        }
+        if ( $in_version_comment ) {
+            return array( 'safe' => false, 'reason' => 'Unclosed version comment at end of statement' );
+        }
+
+        return $this->check_dangerous_tokens( $unquoted );
+    }
+
+    /**
+     * Check a piece of text (unquoted SQL body or conditional-comment interior)
+     * for dangerous tokens. Used by scan_statement_body() and recursively on
+     * conditional-comment interiors.
+     *
+     * @param string $text Text to check — must already be outside quoted strings.
+     * @return array { safe: bool, reason: string }
+     */
+    private function check_dangerous_tokens( $text ) {
+        $upper = strtoupper( $text );
+
+        // Substring checks (case-insensitive).
+        $dangerous = array(
+            'SELECT',
+            'LOAD_FILE',
+            'INTO OUTFILE',
+            'INTO DUMPFILE',
+            'SLEEP(',
+            'BENCHMARK(',
+        );
+        foreach ( $dangerous as $token ) {
+            if ( false !== strpos( $upper, $token ) ) {
+                return array( 'safe' => false, 'reason' => 'Dangerous token "' . $token . '" present' );
+            }
+        }
+        // Whitespace-tolerant forms of the same tokens: INTO<tab>OUTFILE, SLEEP (5),
+        // BENCHMARK\n(...). Additive to the substring list above, never a replacement.
+        if ( preg_match( '/\bINTO\s+(?:OUTFILE|DUMPFILE)\b|\b(?:SLEEP|BENCHMARK)\s+\(/', $upper, $dm ) ) {
+            return array( 'safe' => false, 'reason' => 'Dangerous token "' . preg_replace( '/\s+/', ' ', $dm[0] ) . '" present' );
+        }
+
+        // Word-boundary check: DIRECTORY (DATA DIRECTORY / INDEX DIRECTORY — can write files on disk).
+        if ( preg_match( '/\bDIRECTORY\b/', $upper ) ) {
+            return array( 'safe' => false, 'reason' => 'Dangerous keyword "DIRECTORY" (DATA/INDEX DIRECTORY file write)' );
+        }
+
+        // Word-boundary check: more than one occurrence of TABLE keyword.
+        // CREATE TABLE statements have exactly one; a second TABLE is the
+        // MySQL 8.0.19+ "CREATE TABLE new (...) TABLE orig" copy bypass.
+        // INSERT statements have zero occurrences, so this is also safe for INSERT.
+        if ( preg_match_all( '/\bTABLE\b/', $upper ) > 1 ) {
+            return array( 'safe' => false, 'reason' => 'Extra TABLE keyword (possible CREATE TABLE ... TABLE copy bypass)' );
+        }
+
+        return array( 'safe' => true, 'reason' => '' );
+    }
+
+    /**
+     * Return the index of the ')' that closes the '(' at $open, tracking quote
+     * state so parentheses inside '...', "...", or `...` are ignored. Parens
+     * inside /*! ... *\/ version comments ARE counted, because MySQL executes a
+     * version comment's body as live SQL — matching its paren bookkeeping keeps
+     * the scanner's view of the column-list boundary aligned with the server's.
+     *
+     * @param string $stmt Statement text.
+     * @param int    $open Index of the opening parenthesis.
+     * @return int|false Index of the matching ')', or false if unbalanced.
+     */
+    private function matching_paren( $stmt, $open ) {
+        $len   = strlen( $stmt );
+        $depth = 0;
+        $state = 'none'; // none | single | double | backtick
+        for ( $i = $open; $i < $len; $i++ ) {
+            $ch = $stmt[ $i ];
+            if ( 'single' === $state ) {
+                if ( '\\' === $ch ) { $i++; continue; }
+                if ( "'" === $ch ) { $state = 'none'; }
+                continue;
+            }
+            if ( 'double' === $state ) {
+                if ( '\\' === $ch ) { $i++; continue; }
+                if ( '"' === $ch ) { $state = 'none'; }
+                continue;
+            }
+            if ( 'backtick' === $state ) {
+                // Backtick identifiers don't honour backslash escapes in MySQL.
+                if ( '`' === $ch ) { $state = 'none'; }
+                continue;
+            }
+            // none
+            if ( "'" === $ch ) { $state = 'single'; continue; }
+            if ( '"' === $ch ) { $state = 'double'; continue; }
+            if ( '`' === $ch ) { $state = 'backtick'; continue; }
+            if ( '(' === $ch ) { $depth++; continue; }
+            if ( ')' === $ch ) {
+                $depth--;
+                if ( 0 === $depth ) {
+                    return $i;
+                }
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Validate the table-options tail of a CREATE TABLE statement — everything
+     * after the column-definition list's closing ')'. The exporter only ever
+     * emits storage/charset options there (ENGINE, DEFAULT CHARSET, COLLATE,
+     * AUTO_INCREMENT, ROW_FORMAT, COMMENT, ...) plus an optional partitioning
+     * clause. We reject anything that turns the tail into data/subquery/foreign
+     * storage, which is where the backtick-function and MERGE bypasses live:
+     *   - CREATE TABLE ... VALUES (`load_file`('/etc/hostname'))  → arbitrary read
+     *   - ENGINE=MERGE UNION=(`otherdb`.`secret`)                 → cross-DB read
+     *   - CREATE TABLE ... AS SELECT / ... SELECT                 → arbitrary read
+     *   - ENGINE=FEDERATED ... CONNECTION='...'                   → remote table
+     *
+     * The WHOLE tail is checked, partition clause included: CREATE TABLE accepts
+     * "[IGNORE|REPLACE] [AS] query" AFTER the partition options, so an earlier
+     * version that only checked the options before PARTITION BY let
+     * "PARTITION BY HASH(`id`) PARTITIONS 1 VALUES ROW(1, `load_file`(...))"
+     * through (and a skipped /*!99999 PARTITION BY *\/ opened the same hole).
+     * Partition definitions only use VALUES as VALUES LESS THAN / VALUES IN,
+     * which stay allowed.
+     *
+     * @param string $stmt CREATE TABLE statement, dump delimiter already stripped.
+     * @return array { safe: bool, reason: string }
+     */
+    private function validate_create_table_tail( $stmt ) {
+        if ( ! preg_match( '/^CREATE TABLE\s+(?:IF NOT EXISTS\s+)?`[^`]+`\s*\(/i', $stmt, $m, PREG_OFFSET_CAPTURE ) ) {
+            return array( 'safe' => false, 'reason' => 'CREATE TABLE: unrecognised header' );
+        }
+        // The matched header is anchored at offset 0 and ends with the column-list '('.
+        $open  = strlen( $m[0][0] ) - 1;
+        $close = $this->matching_paren( $stmt, $open );
+        if ( false === $close ) {
+            return array( 'safe' => false, 'reason' => 'CREATE TABLE: unbalanced column-definition parentheses' );
+        }
+
+        $tail = substr( $stmt, $close + 1 );
+
+        // Neutralise quoted literals/identifiers and comment markers so option
+        // keywords can be matched without false hits inside COMMENT='...' text or
+        // a `column`-style name, while keeping version-comment bodies visible
+        // (MySQL executes them). Each quoted run becomes \x01 rather than a space,
+        // so ENGINE='MERGE' can't borrow the next bare word as its engine name.
+        // All three quote kinds MUST be matched in ONE left-to-right pass so the
+        // leftmost opening quote wins, as in MySQL's lexer. Separate passes (single,
+        // then double, then backtick) let a ' inside a "..." literal open a fake
+        // string that hid the rest of the tail up to the next ' (WPPS-581 re-review):
+        //   COMMENT="'" ENGINE=MERGE UNION=(`otherdb`.`secret`) COMMENT='x'
+        $clean = preg_replace( '/\'(?:\\\\.|[^\'\\\\])*\'|"(?:\\\\.|[^"\\\\])*"|`[^`]*`/s', "\x01", $tail ); // '...' "..." `...`
+        $clean = preg_replace( '#/\*!\d*#', ' ', $clean );                   // /*!NNNNN opener
+        $clean = str_replace( array( '/*', '*/' ), ' ', $clean );            // bare comment markers
+        $options = strtoupper( $clean );
+
+        // A table value constructor (MariaDB "VALUES (...)", MySQL "VALUES ROW(...)")
+        // copies arbitrary expressions into the new table. Partition definitions are
+        // the only legitimate VALUES in a tail, always as VALUES LESS THAN / VALUES IN.
+        if ( preg_match( '/\bVALUES\b(?!\s+(?:LESS\s+THAN|IN)\b)/', $options ) ) {
+            return array( 'safe' => false, 'reason' => 'CREATE TABLE tail: forbidden "VALUES" (table value constructor)' );
+        }
+
+        // Keywords that never appear in a legitimate table-options tail and that
+        // turn a CREATE TABLE into a read/copy of other data.
+        $forbidden = array(
+            'SELECT'     => 'CREATE TABLE ... SELECT',
+            'UNION'      => 'MERGE UNION table list',
+            'CONNECTION' => 'FEDERATED remote table',
+            'LIKE'       => 'CREATE TABLE ... LIKE copy',
+        );
+        foreach ( $forbidden as $kw => $desc ) {
+            if ( preg_match( '/\b' . $kw . '\b/', $options ) ) {
+                return array( 'safe' => false, 'reason' => 'CREATE TABLE tail: forbidden "' . $kw . '" (' . $desc . ')' );
+            }
+        }
+        // A bare AS introduces AS SELECT / AS (subquery); no table option uses it.
+        if ( preg_match( '/\bAS\b/', $options ) ) {
+            return array( 'safe' => false, 'reason' => 'CREATE TABLE tail: forbidden "AS"' );
+        }
+
+        // Storage-engine allowlist: engines that only store the table's own rows on the
+        // local server. Anything else (MERGE/MRG_MYISAM, FEDERATED, CONNECT, SPIDER, S3,
+        // BLACKHOLE, ...) is rejected. MySQL's grammar makes "=" optional (ENGINE MERGE)
+        // and lets the name be quoted (ENGINE='CONNECT'), so every ENGINE keyword must be
+        // followed by a bare allowlisted name. \bENGINE\b doesn't match SECONDARY_ENGINE
+        // or ENGINE_ATTRIBUTE.
+        $allowed_engines = array( 'INNODB', 'MYISAM', 'ARIA', 'MEMORY', 'HEAP', 'CSV', 'ARCHIVE', 'SEQUENCE', 'ROCKSDB', 'TOKUDB' );
+        if ( preg_match_all( '/\bENGINE\b\s*=?\s*([A-Z0-9_]*)/', $options, $em ) ) {
+            foreach ( $em[1] as $engine ) {
+                if ( ! in_array( $engine, $allowed_engines, true ) ) {
+                    return array( 'safe' => false, 'reason' => 'CREATE TABLE tail: disallowed storage engine "' . $engine . '"' );
+                }
+            }
+        }
+
+        return array( 'safe' => true, 'reason' => '' );
+    }
+
+    /**
+     * Validate that the VALUES(...) content of an INSERT statement consists
+     * solely of comma-separated double-quoted string literals — the only format
+     * the plugin's exporter produces (export.php:953–967).
+     *
+     * @param string $stmt INSERT statement with the dump delimiter already stripped.
+     * @return array { safe: bool, reason: string }
+     */
+    private function validate_insert_values( $stmt ) {
+        $values_pos = stripos( $stmt, 'VALUES' );
+        if ( false === $values_pos ) {
+            return array( 'safe' => false, 'reason' => 'INSERT: VALUES keyword not found' );
+        }
+
+        $paren_open = strpos( $stmt, '(', $values_pos );
+        if ( false === $paren_open ) {
+            return array( 'safe' => false, 'reason' => 'INSERT: opening paren after VALUES not found' );
+        }
+
+        $paren_close = strrpos( $stmt, ')' );
+        if ( false === $paren_close || $paren_close <= $paren_open ) {
+            return array( 'safe' => false, 'reason' => 'INSERT: closing paren not found' );
+        }
+
+        $values_content = substr( $stmt, $paren_open + 1, $paren_close - $paren_open - 1 );
+        $vc             = ltrim( $values_content );
+
+        while ( '' !== $vc ) {
+            if ( '"' === $vc[0] ) {
+                // Consume double-quoted string, respecting \\ and \" escapes.
+                // Stop list matches the two characters the loop below checks for; keep in
+                // sync if a new rule is added. See LOAD-BEARING STOP LIST note in
+                // scan_statement_body().
+                $j    = 1;
+                $vlen = strlen( $vc );
+                while ( $j < $vlen ) {
+                    $j += strcspn( $vc, "\"\\", $j );
+                    if ( $j >= $vlen ) {
+                        break;
+                    }
+                    if ( '\\' === $vc[ $j ] ) {
+                        $j += 2;
+                        continue;
+                    }
+                    if ( '"' === $vc[ $j ] ) {
+                        $j++;
+                        break;
+                    }
+                    $j++;
+                }
+                $vc = ltrim( substr( $vc, $j ) );
+                // After the string, expect a comma or end of content.
+                if ( '' !== $vc && ',' !== $vc[0] ) {
+                    return array( 'safe' => false, 'reason' => 'INSERT VALUES: unexpected character after quoted string: ' . substr( $vc, 0, 10 ) );
+                }
+                if ( '' !== $vc && ',' === $vc[0] ) {
+                    $vc = ltrim( substr( $vc, 1 ) );
+                }
+            } else {
+                return array(
+                    'safe'   => false,
+                    'reason' => 'INSERT VALUES: non-string token (function call, bare integer, or subquery): ' . substr( $vc, 0, 20 ),
+                );
+            }
+        }
+
+        return array( 'safe' => true, 'reason' => '' );
+    }
 
     /**
      * fetch the file
@@ -930,14 +1552,390 @@ class Wp_Migration_Duplicator_Import
     }
 
     /**
+     * Apply serialization-aware find/replace on each column value inside an
+     * INSERT statement.  Non-INSERT statements fall through to plain
+     * str_replace (table DDL, SET, etc. never contain serialized data).
+     *
+     * @since 1.6.3
+     * @param array  $find    Strings to search for.
+     * @param array  $replace Replacement strings.
+     * @param string $sql     Complete SQL statement (one INSERT row).
+     * @return string
+     */
+    private function replace_in_sql_statement( $find, $replace, $sql ) {
+        $trimmed = ltrim( $sql );
+        if ( stripos( $trimmed, 'INSERT' ) !== 0 ) {
+            return str_replace( $find, $replace, $sql );
+        }
+
+        // Locate the opening '(' of the VALUES tuple (after the VALUES keyword,
+        // so a column-list or backtick-quoted table name containing '(' won't
+        // cause a mis-split).
+        $kw_pos = stripos( $sql, 'VALUES' );
+        if ( false === $kw_pos ) {
+            return str_replace( $find, $replace, $sql );
+        }
+        $values_pos = strpos( $sql, '(', $kw_pos + 6 );
+        if ( false === $values_pos ) {
+            return str_replace( $find, $replace, $sql );
+        }
+
+        // Structural prefix: "INSERT INTO `table` VALUES\n" — safe for plain str_replace.
+        $prefix = substr( $sql, 0, $values_pos );
+        $rest   = substr( $sql, $values_pos );
+
+        $prefix = str_replace( $find, $replace, $prefix );
+        $rest   = $this->replace_in_values_clause( $find, $replace, $rest );
+
+        return $prefix . $rest;
+    }
+
+    /**
+     * Walk a VALUES clause like ("v1","v2","v3");/*END* / and apply
+     * serialization-aware replacement to each double-quoted column value.
+     *
+     * The export always double-quotes every value and MySQL-escapes the
+     * content with real_escape_string, so the parser only needs to handle
+     * backslash-escaped characters inside double quotes.
+     *
+     * @since 1.6.3
+     */
+    private function replace_in_values_clause( $find, $replace, $clause ) {
+        $len    = strlen( $clause );
+        $result = '';
+        $i      = 0;
+
+        while ( $i < $len ) {
+            $ch = $clause[ $i ];
+
+            if ( '"' === $ch ) {
+                // --- extract one quoted value ---
+                $raw = '';
+                $i++; // skip opening quote
+                while ( $i < $len ) {
+                    $c = $clause[ $i ];
+                    if ( '\\' === $c && $i + 1 < $len ) {
+                        $raw .= $c . $clause[ $i + 1 ];
+                        $i  += 2;
+                    } elseif ( '"' === $c ) {
+                        $i++; // skip closing quote
+                        break;
+                    } else {
+                        $raw .= $c;
+                        $i++;
+                    }
+                }
+
+                // Skip values that do not contain any search string.
+                $needs_replace = false;
+                foreach ( $find as $needle ) {
+                    if ( strpos( $raw, $needle ) !== false ) {
+                        $needs_replace = true;
+                        break;
+                    }
+                }
+
+                if ( $needs_replace ) {
+                    $unescaped  = $this->mysql_unescape_value( $raw );
+                    $replaced   = $this->serialized_replace_strings( $find, $replace, $unescaped );
+                    $re_escaped = $this->mysql_escape_value( $replaced );
+                    $result .= '"' . $re_escaped . '"';
+                } else {
+                    $result .= '"' . $raw . '"';
+                }
+            } else {
+                // Structural characters: ( ) , ; whitespace, /*END*/ etc.
+                $result .= $ch;
+                $i++;
+            }
+        }
+
+        return $result;
+    }
+
+    /**
+     * Replace $find with $replace inside a (possibly serialized) string,
+     * updating s:N: length prefixes in place.  Objects, floats, references
+     * and every other token type are preserved byte-for-byte — no
+     * unserialize / re-serialize round-trip.
+     *
+     * Falls back to plain str_replace for non-serialized data or when the
+     * serialized structure cannot be walked (malformed / unknown token).
+     *
+     * @since 1.6.3
+     */
+    private function serialized_replace_strings( $find, $replace, $data ) {
+        if ( ! is_string( $data ) || ! is_serialized( $data ) ) {
+            return str_replace( $find, $replace, $data );
+        }
+
+        $offset = 0;
+        $result = $this->walk_serialized_token( $find, $replace, $data, $offset );
+
+        if ( false === $result ) {
+            // Walker could not parse the structure — plain str_replace is the
+            // best-effort fallback (same as the pre-IS-1085 behaviour).
+            return str_replace( $find, $replace, $data );
+        }
+
+        return $result;
+    }
+
+    /**
+     * Recursively walk one serialized token and rewrite only the content of
+     * s:N:"…"; values (updating the length prefix).  Every other token type
+     * is emitted verbatim so objects, exponent floats, INF/NAN, references,
+     * and custom-serialized blobs survive unchanged.
+     *
+     * @since 1.6.3
+     * @param array  $find    Strings to search for.
+     * @param array  $replace Replacement strings.
+     * @param string $data    Full serialized byte stream.
+     * @param int    &$offset Current read position (advanced in place).
+     * @return string|false   Rewritten token, or false on parse failure.
+     */
+    private function walk_serialized_token( $find, $replace, $data, &$offset ) {
+        if ( ! isset( $data[ $offset ] ) ) {
+            return false;
+        }
+
+        $type = $data[ $offset ];
+
+        switch ( $type ) {
+
+            // ---- String s:N:"…"; ------------------------------------------------
+            case 's':
+                if ( ! preg_match( '/\Gs:(\d+):"/', $data, $m, 0, $offset ) ) {
+                    return false;
+                }
+                $str_len   = (int) $m[1];
+                $str_start = $offset + strlen( $m[0] );
+                $str_end   = $str_start + $str_len;
+
+                if ( $str_end + 1 >= strlen( $data )
+                     || '"' !== $data[ $str_end ]
+                     || ';' !== $data[ $str_end + 1 ] ) {
+                    return false;
+                }
+
+                $value  = substr( $data, $str_start, $str_len );
+                $offset = $str_end + 2; // past ";
+
+                // Double-serialized value: recurse into the inner blob.
+                if ( is_serialized( $value ) ) {
+                    $value = $this->serialized_replace_strings( $find, $replace, $value );
+                } else {
+                    $value = str_replace( $find, $replace, $value );
+                }
+
+                return 's:' . strlen( $value ) . ':"' . $value . '";';
+
+            // ---- Integer i:N; ---------------------------------------------------
+            case 'i':
+                if ( ! preg_match( '/\Gi:-?\d+;/', $data, $m, 0, $offset ) ) {
+                    return false;
+                }
+                $offset += strlen( $m[0] );
+                return $m[0];
+
+            // ---- Double d:…; (exponent, INF, NAN all matched) -------------------
+            case 'd':
+                if ( ! preg_match( '/\Gd:[^;]+;/', $data, $m, 0, $offset ) ) {
+                    return false;
+                }
+                $offset += strlen( $m[0] );
+                return $m[0];
+
+            // ---- Boolean b:0; / b:1; --------------------------------------------
+            case 'b':
+                if ( ! preg_match( '/\Gb:[01];/', $data, $m, 0, $offset ) ) {
+                    return false;
+                }
+                $offset += strlen( $m[0] );
+                return $m[0];
+
+            // ---- NULL N; --------------------------------------------------------
+            case 'N':
+                if ( ! isset( $data[ $offset + 1 ] ) || ';' !== $data[ $offset + 1 ] ) {
+                    return false;
+                }
+                $offset += 2;
+                return 'N;';
+
+            // ---- Array a:N:{…} --------------------------------------------------
+            case 'a':
+                if ( ! preg_match( '/\Ga:(\d+):\{/', $data, $m, 0, $offset ) ) {
+                    return false;
+                }
+                $count   = (int) $m[1];
+                $header  = $m[0];
+                $offset += strlen( $header );
+                $items   = '';
+
+                for ( $i = 0; $i < $count; $i++ ) {
+                    $key = $this->walk_serialized_token( $find, $replace, $data, $offset );
+                    if ( false === $key ) {
+                        return false;
+                    }
+                    $val = $this->walk_serialized_token( $find, $replace, $data, $offset );
+                    if ( false === $val ) {
+                        return false;
+                    }
+                    $items .= $key . $val;
+                }
+
+                if ( ! isset( $data[ $offset ] ) || '}' !== $data[ $offset ] ) {
+                    return false;
+                }
+                $offset++;
+                return $header . $items . '}';
+
+            // ---- Object O:N:"class":M:{…} — header preserved verbatim -----------
+            case 'O':
+                if ( ! preg_match( '/\GO:(\d+):"/', $data, $m, 0, $offset ) ) {
+                    return false;
+                }
+                $cn_len   = (int) $m[1];
+                $cn_start = $offset + strlen( $m[0] );
+                $cn_end   = $cn_start + $cn_len;
+
+                if ( ! preg_match( '/\G":(\d+):\{/', $data, $m2, 0, $cn_end ) ) {
+                    return false;
+                }
+                $prop_count = (int) $m2[1];
+                $header_end = $cn_end + strlen( $m2[0] );
+                $header     = substr( $data, $offset, $header_end - $offset );
+                $offset     = $header_end;
+
+                $items = '';
+                for ( $i = 0; $i < $prop_count; $i++ ) {
+                    $key = $this->walk_serialized_token( $find, $replace, $data, $offset );
+                    if ( false === $key ) {
+                        return false;
+                    }
+                    $val = $this->walk_serialized_token( $find, $replace, $data, $offset );
+                    if ( false === $val ) {
+                        return false;
+                    }
+                    $items .= $key . $val;
+                }
+
+                if ( ! isset( $data[ $offset ] ) || '}' !== $data[ $offset ] ) {
+                    return false;
+                }
+                $offset++;
+                return $header . $items . '}';
+
+            // ---- References R:N; / r:N; — preserved verbatim --------------------
+            case 'R':
+            case 'r':
+                if ( ! preg_match( '/\G[Rr]:\d+;/', $data, $m, 0, $offset ) ) {
+                    return false;
+                }
+                $offset += strlen( $m[0] );
+                return $m[0];
+
+            // ---- Custom-serialized C:N:"class":N:{payload} — opaque, verbatim ---
+            case 'C':
+                if ( ! preg_match( '/\GC:(\d+):"/', $data, $m, 0, $offset ) ) {
+                    return false;
+                }
+                $cn_len   = (int) $m[1];
+                $cn_start = $offset + strlen( $m[0] );
+                $cn_end   = $cn_start + $cn_len;
+
+                if ( ! preg_match( '/\G":(\d+):\{/', $data, $m2, 0, $cn_end ) ) {
+                    return false;
+                }
+                $payload_len   = (int) $m2[1];
+                $payload_start = $cn_end + strlen( $m2[0] );
+                $payload_end   = $payload_start + $payload_len;
+
+                if ( ! isset( $data[ $payload_end ] ) || '}' !== $data[ $payload_end ] ) {
+                    return false;
+                }
+
+                $full   = substr( $data, $offset, $payload_end + 1 - $offset );
+                $offset = $payload_end + 1;
+                return $full;
+
+            default:
+                return false;
+        }
+    }
+
+    /**
+     * Reverse MySQL backslash-escaping produced by real_escape_string.
+     *
+     * @since 1.6.3
+     */
+    private function mysql_unescape_value( $str ) {
+        $out = '';
+        $len = strlen( $str );
+        $i   = 0;
+        while ( $i < $len ) {
+            if ( '\\' === $str[ $i ] && $i + 1 < $len ) {
+                $next = $str[ $i + 1 ];
+                switch ( $next ) {
+                    case '0':  $out .= "\0";   break;
+                    case 'n':  $out .= "\n";   break;
+                    case 'r':  $out .= "\r";   break;
+                    case '\\': $out .= "\\";   break;
+                    case '"':  $out .= '"';    break;
+                    case "'":  $out .= "'";    break;
+                    case 'Z':  $out .= "\x1a"; break;
+                    default:   $out .= $next;  break;
+                }
+                $i += 2;
+            } else {
+                $out .= $str[ $i ];
+                $i++;
+            }
+        }
+        return $out;
+    }
+
+    /**
+     * Re-apply MySQL backslash-escaping (mirrors real_escape_string for
+     * the UTF-8 / ASCII-compatible character set the plugin uses).
+     *
+     * Backslash is replaced first so the subsequent replacements do not
+     * double-escape.
+     *
+     * @since 1.6.3
+     */
+    private function mysql_escape_value( $str ) {
+        return str_replace(
+            array( "\\",   "\0",  "\n",  "\r",  '"',   "'",   "\x1a" ),
+            array( '\\\\', '\\0', '\\n', '\\r', '\\"', "\\'", '\\Z' ),
+            $str
+        );
+    }
+
+    /**
      * @since 1.0.0
      * Serailize and unserailze db data for find and replace
-     * 
+     *
      */
     //TODO Helper Fucntions to be moved using namespacing
     public function webtoffee_serialize($search = '', $replace = '', $data = '', $serialised = FALSE)
     {
-        if (is_string($data) && ($unserialized = @unserialize($data)) !== FALSE) {
+        // Object-injection guard (WPPS-581): decode serialized values WITHOUT ever
+        // instantiating a class. wt_unserialize_safe() is a pure string parser —
+        // it returns a serialized object (O:) as a plain array and refuses custom-
+        // serialized objects (C:), so no __wakeup/__destruct gadget chain can run
+        // (Monolog/Guzzle are bundled). Gate on is_serialized() so a plain string
+        // still falls through to the str_replace path below unchanged. Note: a
+        // serialized object in the backup is rewritten back as a serialized ARRAY
+        // (its class is intentionally not reconstructed).
+        if (is_string($data) && is_serialized($data)) {
+            $unserialized = Wp_Migration_Duplicator_Security_Helper::wt_unserialize_safe($data);
+            if (false === $unserialized) {
+                // Custom-serialized / unparseable blob: leave the original bytes
+                // untouched instead of str_replace-ing them (that would corrupt the
+                // serialized length prefixes).
+                return $data;
+            }
             $data = $this->webtoffee_serialize($search, $replace, $unserialized, TRUE);
         } elseif (is_array($data)) {
             $_tmp = array();
