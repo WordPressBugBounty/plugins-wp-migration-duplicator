@@ -220,8 +220,9 @@ if (!class_exists('Wp_Migration_S3')) {
 
                         $connector->finalizeMultipart($input, $s3bucketname, $file_name);
                         $out['status']  = true;
-                        unlink($out['backup_file']);
-						//unset($out['backup_file']);
+                        // Delete the local copy by its path: $out['backup_file'] is the download URL, so passing
+                        // it to unlink() kept every uploaded full backup in the shared backup folder.
+                        wp_delete_file($sourceFile);
                         $out['msg']     =  esc_html__('Successfully uploaded !!', 'wp-migration-duplicator');
                         Webtoffe_logger::write_log( 'Export','Zip File Successfully uploaded !! ' );
                     } catch (Exception $exception) {
@@ -518,7 +519,7 @@ if (!class_exists('Wp_Migration_S3')) {
             <div class="wt-migrator-cloud-storage-info child-form-item child-wt_mgdb_export_option wt_mgdb_export_option_s3bucket_schedule time_class" style="display:none">
                 <?php
                 $cron_settings = get_option('wt_mgdp_cron_settings', null);
-                $s3_settings = isset($cron_settings['data']) && !empty($cron_settings['data']) ? unserialize($cron_settings['data']):'';
+                $s3_settings = isset($cron_settings['data']) && !empty($cron_settings['data']) ? Wp_Migration_Duplicator_Security_Helper::wt_unserialize_safe($cron_settings['data']):'';
                 $file_name = isset($s3_settings['s3bucket_file_name']) && !empty($s3_settings['s3bucket_file_name']) ? $s3_settings['s3bucket_file_name']:'';
                 $url = admin_url('admin.php?page=wp-migration-duplicator-settings#wt-s3bucket');
                 ?>

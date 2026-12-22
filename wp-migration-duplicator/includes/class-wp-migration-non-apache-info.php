@@ -59,8 +59,9 @@ if (!class_exists('Wt_Mgdb_Inform_Server_Secure')) {
 				<h4><?php esc_html_e( 'Incase of Nginx server, copy the below code into your server config file to restrict public access to the wp-content folder or contact the server team to assist accordingly.', 'wp-migration-duplicator' ); ?></h4>
 				<code>
 					#Deny access to wp-content folders<br />
-					location ~* ^/(wp-content)/(.*?)\.(zip|gz|tar|csv|bzip2|7z)\$ { deny all; }<br />
-					location ~ ^/wp-content/webtoffee_migrations { deny all; }
+					location ~* ^/(wp-content)/(.*?)\.(zip|gz|tar|csv|bzip2|7z)$ { deny all; }<br />
+					location ~ ^/wp-content/webtoffee_migrations { deny all; }<br />
+					location ~ ^/wp-content/migrator_database { deny all; }
 				</code>
 			<?php endif; ?>
 			</p>
@@ -74,6 +75,13 @@ if (!class_exists('Wt_Mgdb_Inform_Server_Secure')) {
 		public function process_server_info__action()
 		{
 			check_ajax_referer($this->plugin);
+			// This file also loads when the Pro plugin is active, which may ship an older helper class.
+			$can_dismiss = method_exists('Wp_Migration_Duplicator_Security_Helper', 'current_user_can_migrate')
+				? Wp_Migration_Duplicator_Security_Helper::current_user_can_migrate()
+				: current_user_can('manage_options');
+			if (!$can_dismiss) {
+				wp_send_json_error(null, 403);
+			}
 			if (isset($_POST['wt_action_type']) && 'dismiss' == $_POST['wt_action_type']) {
 				$this->wt_set_display_server_info(1);
 			}

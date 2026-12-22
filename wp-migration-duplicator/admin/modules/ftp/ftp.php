@@ -206,13 +206,23 @@ if (!class_exists('Wp_Migration_Profile')) {
             if (!Wp_Migration_Duplicator_Security_Helper::check_write_access(WT_MGDP_POST_TYPE, self::$module_id)) {
                 echo json_encode(array('status' => false, 'msg' => esc_html__('Error', 'wp-migration-duplicator')));
                 exit();
-            }            
+            }
+            // Only test hosts the plugin may connect to, so this can't probe the server's own network.
+            $test_host = (isset($_POST['host']) ? sanitize_text_field(wp_unslash($_POST['host'])) : ''); // phpcs:ignore WordPress.Security.NonceVerification.Missing
+            $test_port = (isset($_POST['ftpport']) ? sanitize_text_field(wp_unslash($_POST['ftpport'])) : ''); // phpcs:ignore WordPress.Security.NonceVerification.Missing
+            $test_port = ('' === $test_port ? '21' : $test_port); // An empty port has always meant the FTP default.
+            if (!Wp_Migration_Duplicator_Security_Helper::is_allowed_remote_host($test_host, $test_port)) {
+                return wp_send_json_error(self::get_host_not_allowed_message());
+            }
                 if(isset($_POST['is_sftp']) && $_POST['is_sftp'] == 1 && isset($_POST['ftpport']) && $_POST['ftpport']!=21 ) // phpcs:ignore WordPress.Security.NonceVerification.Missing, WordPress.Security.ValidatedSanitizedInput.InputNotSanitized
 		{
 			include_once "classes/class-sftp.php";
 			$sftp=new Wt_mgdp_Sftp();
-                        $out = array();                        
-			$out=$sftp->test_sftp($_POST, $out); // phpcs:ignore WordPress.Security.NonceVerification.Missing
+                        $out = array();
+			$sftp_profile = $_POST; // phpcs:ignore WordPress.Security.NonceVerification.Missing
+			$sftp_profile['host'] = $test_host; // Connect to exactly the host and port that were checked.
+			$sftp_profile['ftpport'] = $test_port;
+			$out=$sftp->test_sftp($sftp_profile, $out);
 			return $out;
 		}else{
                         
@@ -256,6 +266,16 @@ if (!class_exists('Wp_Migration_Profile')) {
             }
             $id = (isset($_POST['wt_mgdp_ftp_id']) ? intval($_POST['wt_mgdp_ftp_id']) : 0); // phpcs:ignore WordPress.Security.NonceVerification.Missing, WordPress.Security.ValidatedSanitizedInput.InputNotSanitized
             $name = (isset($_POST['wt_mgdp_profilename']) ? sanitize_text_field(wp_unslash($_POST['wt_mgdp_profilename'])) : ''); // phpcs:ignore WordPress.Security.NonceVerification.Missing, WordPress.Security.ValidatedSanitizedInput.InputNotSanitized
+
+            if ($out['status']) {
+                $host = (isset($_POST['wt_mgdp_hostname']) ? sanitize_text_field(wp_unslash($_POST['wt_mgdp_hostname'])) : ''); // phpcs:ignore WordPress.Security.NonceVerification.Missing
+                $port = (isset($_POST['wt_mgdp_ftpport']) ? sanitize_text_field(wp_unslash($_POST['wt_mgdp_ftpport'])) : ''); // phpcs:ignore WordPress.Security.NonceVerification.Missing
+                if (!Wp_Migration_Duplicator_Security_Helper::is_allowed_remote_host($host, $port)) {
+                    $out['msg']    = self::get_host_not_allowed_message();
+                    $out['status'] = false;
+                    return $out;
+                }
+            }
 
             if ($out['status']) //no validation error, ftp edit call, check for duplcate name.
             {
@@ -301,6 +321,18 @@ if (!class_exists('Wp_Migration_Profile')) {
             }
             return $out;
         }
+
+        /**
+         * Message for a host or port that is invalid or that the plugin will not connect to.
+         *
+         * @since 1.6.5
+         * @return string
+         */
+        private static function get_host_not_allowed_message()
+        {
+            return esc_html__('Invalid host or port. Enter a host name or IP address without ftp:// or a path, and a port from 1 to 65535. Local and link-local addresses such as localhost are not allowed.', 'wp-migration-duplicator');
+        }
+
         /**
          * Helper function for getting FTP profile details by name
          * @since 1.1.8
@@ -502,7 +534,7 @@ if (!class_exists('Wp_Migration_Profile')) {
                             $cron_settings = get_option('wt_mgdp_cron_settings', null);
                             $ftp_settings='local';$ftp_profile='';$ftp_path='';$ftp_fname='';$cloud_type='';
                             if($cron_settings){
-                            $ftp_settings = unserialize($cron_settings['data']);
+                            $ftp_settings = Wp_Migration_Duplicator_Security_Helper::wt_unserialize_safe($cron_settings['data']);
                             $cloud_type = isset($cron_settings['display_data']['cloud_details']) ? $cron_settings['display_data']['cloud_details'].'_schedule' : 'local';
                             $ftp_profile = isset($ftp_settings['ftp_profile']) ? $ftp_settings['ftp_profile'] : 0;
                             $ftp_path = isset($ftp_settings['ftp_path']) ? $ftp_settings['ftp_path'] : '';
@@ -875,6 +907,12 @@ if (!class_exists('Wp_Migration_Profile')) {
             $ftp_port   = ( isset( $ftp_details['port'] ) ? $ftp_details['port'] : '' );
             $username   = ( isset( $ftp_details['user_name'] ) ? $ftp_details['user_name'] : '' );
             $password   = ( isset( $ftp_details['password'] ) ? $ftp_details['password'] : '' );
+            // The path is appended to "ftp://host", so one without a leading slash (e.g. "@other-host:25/")
+            // would change the host curl connects to.
+            $ftp_path = '/' . ltrim( $ftp_path, '/' );
+            if ( ! Wp_Migration_Duplicator_Security_Helper::is_valid_remote_host_name( $ftp_server ) ) {
+                wp_send_json_error( self::get_host_not_allowed_message() );
+            }
             $ftp_conn = $this->establish_connection_ftp($ftp_server, $ftp_port, $username, $password);
             $file_names = array();
             // phpcs:ignore WordPress.WP.AlternativeFunctions.curl_curl_init
@@ -885,6 +923,9 @@ if (!class_exists('Wp_Migration_Profile')) {
             curl_setopt($ch, CURLOPT_USERPWD, $username.":".$password); // phpcs:ignore WordPress.WP.AlternativeFunctions.curl_curl_setopt
             curl_setopt($ch, CURLOPT_HTTPAUTH, CURLAUTH_BASIC); // phpcs:ignore WordPress.WP.AlternativeFunctions.curl_curl_setopt
             curl_setopt($ch, CURLOPT_DIRLISTONLY, TRUE); // phpcs:ignore WordPress.WP.AlternativeFunctions.curl_curl_setopt
+            if ( defined( 'CURLOPT_PROTOCOLS' ) ) {
+                curl_setopt($ch, CURLOPT_PROTOCOLS, CURLPROTO_FTP | CURLPROTO_FTPS); // phpcs:ignore WordPress.WP.AlternativeFunctions.curl_curl_setopt
+            }
             $files_list = curl_exec($ch); // phpcs:ignore WordPress.WP.AlternativeFunctions.curl_curl_exec
             curl_close($ch); // phpcs:ignore WordPress.WP.AlternativeFunctions.curl_curl_close
         

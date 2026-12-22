@@ -5,7 +5,7 @@ Tags:  wordpress backup, wordpress restore, wordpress migration, database restor
 Requires at least: 3.3
 Tested up to: 7.2
 Requires PHP: 5.6
-Stable tag: 1.6.3
+Stable tag: 1.6.4
 License: GPLv3
 License URI: https://www.gnu.org/licenses/gpl-3.0.html
 
@@ -118,14 +118,22 @@ Yes. You can migrate your WordPress site between any hosts with the plugin.
 
 == Changelog ==
 
-= 1.6.3 2026-12-02 =
-* [Security] - Vulnerability fix. Hardened backup import validation and added permission checks to AJAX actions. Credit: Priyanshu Kumar Thakur (Gravion).
-* [Compatibility] - Tested OK with WordPress 7.2-RC3
+= 1.6.4 2026-12-22 =
+* [Security] - Vulnerability fix. On Multisite, backup, restore and migration are now available only to Super Admins on the main site. Hardened backup upload and restore checks. Credit: Aaron (WellKnown).
+* [Fix] - Restoring a backup no longer removes database tables that don't use the site's table prefix.
+* [Fix] - Backups zipped inside an extra folder are unpacked correctly during import.
+* [Fix] - Local backup files are now removed from the server after a successful upload to Amazon S3 or Google Drive.
+* [Fix] - A new backup can no longer be started while another backup is running.
+* [Compatibility] - Tested OK with WordPress 7.2
 
 [See changelog for all versions](https://plugins.svn.wordpress.org/wp-migration-duplicator/trunk/changelog.txt)
 
 == Upgrade notice ==
 
-= 1.6.3 =
-* [Security] - Vulnerability fix. Hardened backup import validation and added permission checks to AJAX actions. Credit: Priyanshu Kumar Thakur (Gravion).
-* [Compatibility] - Tested OK with WordPress 7.2-RC3
+= 1.6.4 =
+* [Security] - Vulnerability fix. On Multisite, backup, restore and migration are now available only to Super Admins on the main site. Hardened backup upload and restore checks. Credit: Aaron (WellKnown).
+* [Fix] - Restoring a backup no longer removes database tables that don't use the site's table prefix.
+* [Fix] - Backups zipped inside an extra folder are unpacked correctly during import.
+* [Fix] - Local backup files are now removed from the server after a successful upload to Amazon S3 or Google Drive.
+* [Fix] - A new backup can no longer be started while another backup is running.
+* [Compatibility] - Tested OK with WordPress 7.2

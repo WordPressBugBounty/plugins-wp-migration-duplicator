@@ -12,7 +12,7 @@
  * Plugin Name:       WebToffee WP Backup and Migration
  * Plugin URI:        https://wordpress.org/plugins/wp-migration-duplicator/
  * Description:       Migrate WordPress contents and database quickly with ease.
- * Version:           1.6.3
+ * Version:           1.6.4
  * Author:            WebToffee
  * Author URI:        https://www.webtoffee.com/
  * License:           GPL-3.0+
@@ -40,7 +40,7 @@ if(!defined('WP_MIGRATION_DUPLICATOR_VERSION')) //check plugin file already incl
     /**
      * Currently plugin version.
      */
-    define('WP_MIGRATION_DUPLICATOR_VERSION', '1.6.3' );
+    define('WP_MIGRATION_DUPLICATOR_VERSION', '1.6.4' );
 }
 if ( !defined( 'WT_MGDP_PLUGIN_DEBUG_BASIC_TROUBLESHOOT' ) ) {
 	define( 'WT_MGDP_PLUGIN_DEBUG_BASIC_TROUBLESHOOT', 'https://www.webtoffee.com/finding-php-error-logs-in-migrator-plugin/' );
@@ -61,6 +61,13 @@ function wt_mgdp_run_security_cleanup_1_6_1() {
 		return;
 	}
 	if ( ! class_exists( 'Wp_Migration_Duplicator' ) ) {
+		return;
+	}
+	// admin_init also fires for logged-out admin-ajax.php requests, and this empties the folder that
+	// every site on a network shares. Run it only for a user who may use the plugin, which on
+	// Multisite means a Super Admin on the main site (WPPS-586).
+	if ( ! method_exists( 'Wp_Migration_Duplicator_Security_Helper', 'current_user_can_migrate' )
+		|| ! Wp_Migration_Duplicator_Security_Helper::current_user_can_migrate() ) {
 		return;
 	}
 	$wt_mgdp_db_dir = Wp_Migration_Duplicator::$database_dir;
@@ -140,6 +147,10 @@ function wt_wp_migration_duplicator_plugin_action_links_basic( $links ) {
 
 	if ( array_key_exists( 'deactivate', $links ) ) {
 		$links[ 'deactivate' ] = str_replace( '<a', '<a class="wtmigrator-deactivate-link"', $links[ 'deactivate' ] );
+	}
+	// Multisite sub-sites have no plugin pages (WPPS-586), so drop the Settings link there.
+	if ( is_multisite() && ! is_main_site() ) {
+		array_shift( $plugin_links );
 	}
 	return array_merge( $plugin_links, $links );
 }

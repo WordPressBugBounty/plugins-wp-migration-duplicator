@@ -73,7 +73,7 @@ class Wp_Migration_Duplicator_Import
     public function wt_save_import_settings($out)
     {
         $nonce = (isset($_REQUEST['_wpnonce']) ? sanitize_text_field(wp_unslash($_REQUEST['_wpnonce'])) : '');
-        if (!(wp_verify_nonce($nonce, $this->module_id)) || !(current_user_can('manage_options'))) {
+        if (!(wp_verify_nonce($nonce, $this->module_id)) || !Wp_Migration_Duplicator_Security_Helper::current_user_can_migrate()) {
             return;
         }
 
@@ -154,7 +154,7 @@ class Wp_Migration_Duplicator_Import
     public function ajax_main()
     {
         $nonce = (isset($_REQUEST['_wpnonce']) ? sanitize_text_field(wp_unslash($_REQUEST['_wpnonce'])) : '');
-        if (!(wp_verify_nonce($nonce, $this->module_id)) || !(current_user_can('manage_options'))) {
+        if (!(wp_verify_nonce($nonce, $this->module_id)) || !Wp_Migration_Duplicator_Security_Helper::current_user_can_migrate()) {
             return;
         }
 
@@ -304,9 +304,15 @@ class Wp_Migration_Duplicator_Import
         if (count($path_Array) > 0) {
             $real_offset = $offset;
             $total_imported_checkpoints = $real_offset + 1;
-            if (isset($path_Array[$real_offset])) {
+            if (isset($path_Array[$real_offset]) && is_array($path_Array[$real_offset])) {
                 foreach ($path_Array[$real_offset] as $f_key => $filename) {
 
+                    // The path list is a file on disk, so only open (and later delete) SQL parts inside the
+                    // database folder (WPPS-586).
+                    if (!$this->is_database_part_file($filename)) {
+                        Webtoffe_logger::write_log('Import', 'Database backup file is missing or outside the database folder; skipped.');
+                        continue;
+                    }
                     if (!file_exists($filename)) {
                         Webtoffe_logger::write_log('Import', 'Database backup file is missing. ');
                         continue;
@@ -401,8 +407,9 @@ class Wp_Migration_Duplicator_Import
 
         if ($total_checkpoints <= $new_offset) {
             if (isset($_POST['attachment_url']) && !empty($_POST['attachment_url'])) { // phpcs:ignore WordPress.Security.NonceVerification.Missing
-                if (strstr(basename($_POST['attachment_url']), "local_file_")) { // phpcs:ignore WordPress.Security.NonceVerification.Missing, WordPress.Security.ValidatedSanitizedInput.InputNotSanitized, WordPress.Security.ValidatedSanitizedInput.MissingUnslash
-                    $file_path = Wp_Migration_Duplicator::$backup_dir . '/' . basename($_POST['attachment_url']); // phpcs:ignore WordPress.Security.NonceVerification.Missing, WordPress.Security.ValidatedSanitizedInput.InputNotSanitized, WordPress.Security.ValidatedSanitizedInput.MissingUnslash
+                $uploaded_name = $this->get_uploaded_import_file_name($_POST['attachment_url']); // phpcs:ignore WordPress.Security.NonceVerification.Missing, WordPress.Security.ValidatedSanitizedInput.InputNotSanitized, WordPress.Security.ValidatedSanitizedInput.MissingUnslash
+                if ('' !== $uploaded_name) {
+                    $file_path = Wp_Migration_Duplicator::$backup_dir . '/' . $uploaded_name;
                     if (file_exists($file_path)) {
                         unlink($file_path); // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_unlink
                     }
@@ -1099,6 +1106,135 @@ class Wp_Migration_Duplicator_Import
     }
 
     /**
+     * Top-level folders of a backup's wp-content content, used to recognise a wrapper folder.
+     *
+     * @return array
+     */
+    private static function known_content_dirs()
+    {
+        return array('migrator_database', 'plugins', 'themes', 'uploads', 'mu-plugins');
+    }
+
+    /**
+     * WordPress's own wp-content folders that hold plugins/ or themes/ subfolders (languages/plugins,
+     * upgrade-temp-backup/themes...). A backup that holds only one of them is not wrapped.
+     *
+     * @return array Lower-case folder names.
+     */
+    private static function non_wrapper_dirs()
+    {
+        return array('languages', 'upgrade', 'upgrade-temp-backup');
+    }
+
+    /**
+     * Check every entry of a backup zip before it is extracted into wp-content (WPPS-586).
+     *
+     * Rejects absolute paths, drive letters, ".." segments, and anything aimed at the plugin's own working
+     * folder (webtoffee_migrations), whose files later import steps read. There is deliberately no allowlist of
+     * top-level folders: the export packs everything in wp-content (drop-ins, languages, plugin data folders),
+     * and restoring those must keep working.
+     *
+     * Also detects one wrapper folder, for zips repackaged as "mybackup/plugins/...".
+     *
+     * @param PclZip $archive Archive to inspect.
+     * @return array { safe: bool, reason: string, wrapper: string }
+     */
+    private function check_archive_entries($archive)
+    {
+        $result = array('safe' => false, 'reason' => '', 'wrapper' => '');
+        $entries = $archive->listContent();
+        if (!is_array($entries)) {
+            $result['reason'] = 'Unable to read the zip file list.';
+            return $result;
+        }
+
+        $paths = array();
+        foreach ($entries as $entry) {
+            $name = isset($entry['filename']) ? str_replace('\\', '/', (string) $entry['filename']) : '';
+            if ('' === $name || false !== strpos($name, "\0")) {
+                $result['reason'] = 'Empty or invalid entry name.';
+                return $result;
+            }
+            if ('/' === $name[0] || preg_match('#^[A-Za-z]:#', $name)) {
+                $result['reason'] = 'Absolute path: ' . $name;
+                return $result;
+            }
+            $segments = array();
+            foreach (explode('/', $name) as $segment) {
+                if ('..' === $segment) {
+                    $result['reason'] = 'Parent directory segment: ' . $name;
+                    return $result;
+                }
+                if ('' !== $segment && '.' !== $segment) {
+                    $segments[] = $segment;
+                }
+            }
+            if (!empty($segments)) {
+                $paths[] = $segments;
+            }
+        }
+
+        $wrapper = $this->find_wrapper_folder($paths);
+
+        // Check the top-level folder of every entry, and for entries inside a wrapper also the folder below it,
+        // which flattening would move to the top. Checking only the folder below the wrapper would let a zip
+        // wrapped in "webtoffee_migrations/" through: that folder always exists, so the zip is extracted into it.
+        $work_dir = strtolower(basename(Wp_Migration_Duplicator::$backup_dir));
+        foreach ($paths as $segments) {
+            $top_folders = array($segments[0]);
+            if ('' !== $wrapper && $wrapper === $segments[0] && count($segments) > 1) {
+                $top_folders[] = $segments[1];
+            }
+            foreach ($top_folders as $folder) {
+                if ($work_dir === strtolower($folder)) {
+                    $result['reason'] = 'Entry targets the plugin working folder: ' . implode('/', $segments);
+                    return $result;
+                }
+            }
+        }
+
+        $result['safe'] = true;
+        $result['wrapper'] = $wrapper;
+        return $result;
+    }
+
+    /**
+     * Find a wrapper folder: one top-level folder that holds every entry of the zip, with a known content folder
+     * directly inside it (zips repackaged as "mybackup/plugins/...").
+     *
+     * Every entry must be inside it: the plugin's own backups also hold wp-content files such as index.php at
+     * the top level, so a backup that only lacks plugins/, themes/ and uploads/ is not mistaken for a wrapped
+     * one. Folders listed in non_wrapper_dirs() are never wrappers.
+     *
+     * @param array $paths Entry paths, each split into segments.
+     * @return string Wrapper folder name, or '' if the zip is not wrapped.
+     */
+    private function find_wrapper_folder($paths)
+    {
+        $known = self::known_content_dirs();
+        $wrapper = '';
+        $holds_known_dir = false;
+        foreach ($paths as $segments) {
+            if ('__macosx' === strtolower($segments[0])) {
+                continue; // Resource forks added when the zip is made with macOS "Compress".
+            }
+            if ('' === $wrapper) {
+                $wrapper = $segments[0];
+            } elseif ($wrapper !== $segments[0]) {
+                return ''; // More than one item at the top level.
+            }
+            if (count($segments) >= 2 && in_array($segments[1], $known, true)) {
+                $holds_known_dir = true;
+            }
+        }
+        if ('' === $wrapper || !$holds_known_dir || in_array($wrapper, $known, true)
+            || in_array(strtolower($wrapper), self::non_wrapper_dirs(), true)) {
+            return '';
+        }
+        return $wrapper;
+    }
+
+    /**
      * Recursively merge $src directory (or file) into $dest, moving files.
      * Used to flatten a wrapper folder from a zip without clobbering existing folders.
      */
@@ -1133,7 +1269,7 @@ class Wp_Migration_Duplicator_Import
         $parse_url = parse_url($attachment_url);
         $real_url = Wp_Migration_Duplicator::$backup_dir . '/' . basename($parse_url['path']);
 
-        if (!strpos($real_url, '.zip')) {
+        if ('.zip' !== strtolower(substr($real_url, -4))) {
             Webtoffe_logger::write_log('Import', 'Please upload Zip file');
             $out['msg'] = __("Please upload Zip file", 'wp-migration-duplicator');
             $out['sub_label'] = '<br /><span style="color:red;">' . $out['msg'] . '</span>';
@@ -1159,6 +1295,40 @@ class Wp_Migration_Duplicator_Import
             include ABSPATH . 'wp-admin/includes/class-pclzip.php';
         }
         $archive = new PclZip($real_url);
+
+        // Check every entry before writing anything (WPPS-586). PCLZIP_OPT_EXTRACT_DIR_RESTRICTION is not
+        // enough: it compares paths as text, so "wp-content/../x" still counts as inside wp-content.
+        $archive_check = $this->check_archive_entries($archive);
+        if (!$archive_check['safe']) {
+            Webtoffe_logger::write_log('Import', 'Backup file rejected: ' . $archive_check['reason']);
+            $out['status'] = false;
+            $out['step_finished'] = 0;
+            $out['label'] = __('Something went wrong!', 'wp-migration-duplicator');
+            $out['msg'] = __('This backup file contains unsafe paths and was not imported.', 'wp-migration-duplicator');
+            $out['sub_label'] = '<br /><span style="color:red;">' . $out['msg'] . '</span>';
+            return $out;
+        }
+        // Flatten only into a name that is free in wp-content. Flattening moves the whole folder's contents into
+        // wp-content and deletes it, so an existing folder (another plugin's, or a leftover from an earlier import
+        // that may hold older SQL parts) must never be flattened. Extracting without flattening would leave the
+        // backup's files and database in wp-content/<wrapper>, and the import would report success without
+        // restoring anything, so stop here before anything is written.
+        $wrapper = $archive_check['wrapper'];
+        if ('' !== $wrapper && file_exists($extract_to . '/' . $wrapper)) {
+            Webtoffe_logger::write_log('Import', "Backup file rejected: its files are inside a folder named '$wrapper', and wp-content/$wrapper already exists.");
+            $out['status'] = false;
+            $out['step_finished'] = 0;
+            $out['label'] = __('Something went wrong!', 'wp-migration-duplicator');
+            $out['msg'] = sprintf(
+                // translators: %1$s: name of the folder that holds everything in the backup zip, %2$s: that folder's path in wp-content.
+                esc_html__('The backup files are inside a folder named "%1$s", and %2$s already exists. Remove or rename %2$s, then import again.', 'wp-migration-duplicator'),
+                esc_html($wrapper),
+                esc_html('wp-content/' . $wrapper)
+            );
+            $out['sub_label'] = '<br /><span style="color:red;">' . $out['msg'] . '</span>';
+            return $out;
+        }
+
         if ($archive->extract(PCLZIP_OPT_PATH, $extract_to) == 0) {
             $error_message = "Cannot open " . $real_url . " for writing.";
             Webtoffe_logger::write_log('Import', $error_message);
@@ -1182,61 +1352,26 @@ class Wp_Migration_Duplicator_Import
              * export (no DB at all) can still be wrapped, so we check for ANY of the
              * known top-level content folders.
              */
-            $known_content_dirs = array('migrator_database', 'plugins', 'themes', 'uploads', 'mu-plugins');
-
-            $has_content_at_root = false;
-            foreach ($known_content_dirs as $known_dir) {
-                if (is_dir($extract_to . '/' . $known_dir)) {
-                    $has_content_at_root = true;
-                    break;
-                }
-            }
-
-            if (!$has_content_at_root) {
-                $zip_basename = basename($real_url, '.zip');
-                $possible_wrappers = array_unique(array_filter(array(
-                    $extract_to . '/' . $zip_basename,
-                )));
-                // also check any single top-level folder that itself contains a known content folder
-                foreach (glob($extract_to . '/*', GLOB_ONLYDIR) as $top_dir) {
-                    foreach ($known_content_dirs as $known_dir) {
-                        if (is_dir($top_dir . '/' . $known_dir)) {
-                            $possible_wrappers[] = $top_dir;
-                            break;
+            // The wrapper is detected from the zip listing (check_archive_entries()). Checking wp-content on disk
+            // never worked: a live site always has plugins/, themes/ and uploads/ there.
+            if ('' !== $wrapper) {
+                $wrapper_dir = $extract_to . '/' . $wrapper;
+                if (is_dir($wrapper_dir)) {
+                    Webtoffe_logger::write_log('Import', "Wrapper folder detected at $wrapper_dir. Flattening into $extract_to.");
+                    foreach (scandir($wrapper_dir) as $item) {
+                        if ($item === '.' || $item === '..') {
+                            continue;
+                        }
+                        $src = $wrapper_dir . '/' . $item;
+                        $dest = $extract_to . '/' . $item;
+                        if (file_exists($dest)) {
+                            // destination already exists (e.g. plugins/themes folder) - merge recursively
+                            $this->rrmerge($src, $dest);
+                        } else {
+                            rename($src, $dest); // phpcs:ignore WordPress.WP.AlternativeFunctions.rename_rename
                         }
                     }
-                }
-                $possible_wrappers = array_unique($possible_wrappers);
-
-                foreach ($possible_wrappers as $wrapper_dir) {
-                    if (!is_dir($wrapper_dir)) {
-                        continue;
-                    }
-                    $wrapper_has_content = false;
-                    foreach ($known_content_dirs as $known_dir) {
-                        if (is_dir($wrapper_dir . '/' . $known_dir)) {
-                            $wrapper_has_content = true;
-                            break;
-                        }
-                    }
-                    if ($wrapper_has_content) {
-                        Webtoffe_logger::write_log('Import', "Wrapper folder detected at $wrapper_dir. Flattening into $extract_to.");
-                        foreach (scandir($wrapper_dir) as $item) {
-                            if ($item === '.' || $item === '..') {
-                                continue;
-                            }
-                            $src = $wrapper_dir . '/' . $item;
-                            $dest = $extract_to . '/' . $item;
-                            if (file_exists($dest)) {
-                                // destination already exists (e.g. plugins/themes folder) - merge recursively
-                                $this->rrmerge($src, $dest);
-                            } else {
-                                rename($src, $dest); // phpcs:ignore WordPress.WP.AlternativeFunctions.rename_rename
-                            }
-                        }
-                        $this->rrmdir($wrapper_dir);
-                        break;
-                    }
+                    $this->rrmdir($wrapper_dir);
                 }
             }
 
@@ -1383,6 +1518,26 @@ class Wp_Migration_Duplicator_Import
         return $out;
     }
 
+    /**
+     * Whether a path is an existing .sql file inside the migrator_database folder.
+     *
+     * @param mixed $path Path read from import_db_path_details.json.
+     * @return bool
+     */
+    private function is_database_part_file($path)
+    {
+        if (!is_string($path) || '.sql' !== strtolower(substr($path, -4))) {
+            return false;
+        }
+        $real_path = realpath($path);
+        $real_dir = realpath(Wp_Migration_Duplicator::$database_dir);
+        if (false === $real_path || false === $real_dir) {
+            return false;
+        }
+        $real_dir = trailingslashit(wp_normalize_path($real_dir));
+        return 0 === strpos(wp_normalize_path($real_path), $real_dir);
+    }
+
     public static function wt_split_file_path($fileData)
     {
 
@@ -1456,10 +1611,23 @@ class Wp_Migration_Duplicator_Import
      * @since 1.1.8
      */
 
+    /**
+     * Whether a table name is a plain identifier that is safe to quote with backticks.
+     *
+     * @param mixed $name Table name.
+     * @return bool
+     */
+    private function is_plain_table_name($name)
+    {
+        return is_string($name) && 1 === preg_match('/^[A-Za-z0-9_$-]{1,64}$/', $name);
+    }
+
     public function finalize_migration($out)
     {
         global $wpdb;
         $old_version_flag = TRUE;
+        $tbl_Array = array();
+        $path_Array = array();
         $connection = @mysqli_connect(DB_HOST, DB_USER, DB_PASSWORD, DB_NAME); // phpcs:ignore WordPress.DB.RestrictedFunctions.mysql_mysqli_connect
         @mysqli_query($connection, "SET FOREIGN_KEY_CHECKS = 0;"); // phpcs:ignore WordPress.DB.RestrictedFunctions.mysql_mysqli_query
         @mysqli_query($connection, "SET SESSION sql_mode = ''"); // phpcs:ignore WordPress.DB.RestrictedFunctions.mysql_mysqli_query
@@ -1477,10 +1645,11 @@ class Wp_Migration_Duplicator_Import
         $tbl_file_name = Wp_Migration_Duplicator::$database_dir . "/webtofee_tables.json";
         if (file_exists($tbl_file_name)) {
             $import_db_help = json_decode(file_get_contents($tbl_file_name), true);
-            $tbl_Array = $import_db_help['wt_tables'];
+            $tbl_Array = (isset($import_db_help['wt_tables']) && is_array($import_db_help['wt_tables'])) ? $import_db_help['wt_tables'] : array();
         } else {
             if (file_exists(Wp_Migration_Duplicator::$backup_dir . '/import_db_path_details.json')) {
                 $path_Array = json_decode(file_get_contents(Wp_Migration_Duplicator::$backup_dir . '/import_db_path_details.json'), true);
+                $path_Array = is_array($path_Array) ? $path_Array : array();
             }
             if (count($path_Array) == 1) {
                 $old_version_flag = FALSE;
@@ -1495,14 +1664,26 @@ class Wp_Migration_Duplicator_Import
             $sql = '';
             Webtoffe_logger::write_log('Import', 'Table renaming started.');
             foreach ($tbl_Array as $table) {
+                // Table names come from webtofee_tables.json inside the backup zip: accept plain identifiers only
+                // and always quote them, so a name like "foo, wp_users" can't drop extra tables (WPPS-586).
+                if (!$this->is_plain_table_name($table)) {
+                    Webtoffe_logger::write_log('Import', 'Skipped an invalid table name in the table list.');
+                    continue;
+                }
                 $new_table = str_replace('webtoffee_', $wpdb->prefix, $table);
-                if (mysqli_num_rows(mysqli_query($connection, "SHOW TABLES LIKE '$table'"))) { // phpcs:ignore WordPress.DB.RestrictedFunctions.mysql_mysqli_query,WordPress.DB.RestrictedFunctions.mysql_mysqli_num_rows
-                    $drop_sql = 'DROP TABLE IF EXISTS ' . $new_table . ';';
+                // Tables without the site prefix were restored under their real name by import_db(). Renaming
+                // them onto themselves used to DROP the freshly restored table.
+                if ($new_table === $table || !$this->is_plain_table_name($new_table)) {
+                    continue;
+                }
+                $like_table = mysqli_real_escape_string($connection, $wpdb->esc_like($table)); // phpcs:ignore WordPress.DB.RestrictedFunctions.mysql_mysqli_real_escape_string
+                if (mysqli_num_rows(mysqli_query($connection, "SHOW TABLES LIKE '$like_table'"))) { // phpcs:ignore WordPress.DB.RestrictedFunctions.mysql_mysqli_query,WordPress.DB.RestrictedFunctions.mysql_mysqli_num_rows
+                    $drop_sql = 'DROP TABLE IF EXISTS `' . $new_table . '`;';
                     if (!mysqli_query($connection, $drop_sql)) { // phpcs:ignore WordPress.DB.RestrictedFunctions.mysql_mysqli_query
                         Webtoffe_logger::write_log('Import', 'DB rename faild.connection errer---' . serialize($connection->error) . '---');
                     }
                     unset($drop_sql);
-                    $sql_rename = 'RENAME TABLE ' . $table . ' TO ' . $new_table . ';';
+                    $sql_rename = 'RENAME TABLE `' . $table . '` TO `' . $new_table . '`;';
                     if (!mysqli_query($connection, $sql_rename)) { // phpcs:ignore WordPress.DB.RestrictedFunctions.mysql_mysqli_query
                         Webtoffe_logger::write_log('Import', 'DB rename faild.connection errer---' . serialize($connection->error) . '---');
                     }
@@ -1980,19 +2161,9 @@ class Wp_Migration_Duplicator_Import
         if (isset($_FILES['wt_mgdp_import_file'])) // phpcs:ignore WordPress.Security.NonceVerification.Missing
         {
 
-            $allowed_import_file_type_mime = array(
-                'zip' => 'zip',
-            );
-            $is_file_type_allowed = false;
-            if (!in_array($_FILES['wt_mgdp_import_file']['type'], $allowed_import_file_type_mime)) { // phpcs:ignore WordPress.Security.NonceVerification.Missing, WordPress.Security.ValidatedSanitizedInput.InputNotValidated
-                /* Not allowed file type. [Bug fix for Windows OS]Then verify it again with file extension */
-                $ext = isset($_FILES['wt_mgdp_import_file']['name']) ? pathinfo($_FILES['wt_mgdp_import_file']['name'], PATHINFO_EXTENSION) : ''; // phpcs:ignore WordPress.Security.NonceVerification.Missing, WordPress.Security.ValidatedSanitizedInput.InputNotValidated, WordPress.Security.ValidatedSanitizedInput.InputNotSanitized
-                if (isset($allowed_import_file_type_mime[$ext])) /* extension exists. */ {
-                    $is_file_type_allowed = true;
-                }
-            } else {
-                $is_file_type_allowed = true;
-            }
+            // Only .zip uploads. The MIME type is sent by the client and can't be trusted (WPPS-586).
+            $upload_name = isset($_FILES['wt_mgdp_import_file']['name']) && is_string($_FILES['wt_mgdp_import_file']['name']) ? $_FILES['wt_mgdp_import_file']['name'] : ''; // phpcs:ignore WordPress.Security.NonceVerification.Missing, WordPress.Security.ValidatedSanitizedInput.InputNotValidated, WordPress.Security.ValidatedSanitizedInput.InputNotSanitized
+            $is_file_type_allowed = ('zip' === strtolower(pathinfo($upload_name, PATHINFO_EXTENSION)));
 
             if ($is_file_type_allowed) /* Allowed file type */ {
 
@@ -2028,7 +2199,8 @@ class Wp_Migration_Duplicator_Import
                     } else {
 
                         if (!empty($_FILES)) { // phpcs:ignore WordPress.Security.NonceVerification.Missing
-                            foreach ($_FILES as $file) { // phpcs:ignore WordPress.Security.NonceVerification.Missing
+                            // Only the field whose type was checked above; other $_FILES entries are ignored.
+                            foreach (array($_FILES['wt_mgdp_import_file']) as $file) { // phpcs:ignore WordPress.Security.NonceVerification.Missing
                                 if ($file['error'] != 0) {
                                     $errors[] = array('text' => 'File error', 'error' => $file['error'], 'name' => $file['name']);
                                     continue;
@@ -2049,6 +2221,11 @@ class Wp_Migration_Duplicator_Import
                                         exit;
                                     } else {
                                         $tmp_file_path = $chunks_res['path'];
+                                        if (!$this->has_zip_signature($tmp_file_path)) {
+                                            @unlink($tmp_file_path); // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_unlink
+                                            $out['msg'] = __('Invalid file type. Only ZIP files are allowed.', 'wp-migration-duplicator');
+                                            continue;
+                                        }
                                         $out['msg'] = '';
                                         $out['status'] = 1;
                                         $out['url'] = $tmp_file_path;
@@ -2122,7 +2299,13 @@ class Wp_Migration_Duplicator_Import
         $warnings = array();
         $dir = Wp_Migration_Duplicator::$backup_dir . "/tmp/";
 
-        $identifier = (isset($post_data['dzUuid'])) ? trim($post_data['dzUuid']) : '';
+        $identifier = (isset($post_data['dzUuid']) && is_string($post_data['dzUuid'])) ? trim($post_data['dzUuid']) : '';
+        // The id becomes a folder name that is later deleted recursively, so allow only Dropzone's UUID
+        // characters. "../../plugins" would otherwise point at, and delete, wp-content/plugins (WPPS-586).
+        if (!preg_match('/^[A-Za-z0-9-]{1,64}$/', $identifier)) {
+            $errors[] = array('text' => 'Invalid upload id');
+            return array('final' => false, 'successes' => $successes, 'errors' => $errors, 'warnings' => $warnings);
+        }
 
         $file_chunks_folder = "$dir$identifier";
         if (!is_dir($file_chunks_folder)) {
@@ -2130,9 +2313,13 @@ class Wp_Migration_Duplicator_Import
         }
 
         $filename = str_replace(array(' ', '(', ')'), '_', $filename); # remove problematic symbols
+        $filename = sanitize_file_name(basename(str_replace('\\', '/', $filename)));
         $info = pathinfo($filename);
-        $extension = isset($info['extension']) ? '.' . strtolower($info['extension']) : '';
+        $extension = '.zip'; // upload_import_file() accepts .zip only.
         $filename = $info['filename'];
+        if ('' === $filename) {
+            $filename = 'backup';
+        }
 
         $totalSize = (isset($post_data['dzTotalFileSize'])) ? (int) $post_data['dzTotalFileSize'] : 0;
         $totalChunks = (isset($post_data['dzTotalChunkCount'])) ? (int) $post_data['dzTotalChunkCount'] : 0;
@@ -2244,6 +2431,41 @@ class Wp_Migration_Duplicator_Import
     }
 
 
+    /**
+     * Whether a file starts with a zip signature (local file header, empty archive or spanned marker).
+     *
+     * @param string $path File path.
+     * @return bool
+     */
+    private function has_zip_signature($path)
+    {
+        $fp = @fopen($path, 'rb'); // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fopen
+        if (!$fp) {
+            return false;
+        }
+        $magic = fread($fp, 4); // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fread
+        fclose($fp); // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose
+        return in_array($magic, array("PK\x03\x04", "PK\x05\x06", "PK\x07\x08"), true);
+    }
+
+    /**
+     * Get the file name of an uploaded import zip from a path or URL, or '' if it isn't one.
+     *
+     * Only files this module saved (local_file_<time>_<name>.zip) qualify, so other files in the working
+     * folder, such as .htaccess, can't be targeted. Backslashes count as separators for Windows hosts.
+     *
+     * @param mixed $file_url Path or URL sent by the browser.
+     * @return string
+     */
+    private function get_uploaded_import_file_name($file_url)
+    {
+        if (!is_string($file_url) || '' === $file_url) {
+            return '';
+        }
+        $file_name = basename(str_replace('\\', '/', wp_unslash($file_url)));
+        return preg_match('/^local_file_[0-9]+_[^\/]+\.zip$/', $file_name) ? $file_name : '';
+    }
+
     function getNextAvailableFilename($rel_path, $orig_file_name, $extension, &$errors)
     {
         if (file_exists("$rel_path$orig_file_name$extension")) {
@@ -2300,18 +2522,25 @@ class Wp_Migration_Duplicator_Import
      */
     public function delete_import_file($file_url)
     {
-        $file_url = is_array($file_url) && isset($_POST['file_url']) && !empty(isset($_POST['file_url'])) ? $_POST['file_url'] : $file_url; // phpcs:ignore WordPress.Security.NonceVerification.Missing, WordPress.Security.ValidatedSanitizedInput.InputNotSanitized, WordPress.Security.ValidatedSanitizedInput.MissingUnslash
-        $file_path_arr = explode("/", $file_url);
-        $file_name = end($file_path_arr);
-        $file_path = $this->get_file_path($file_name);
-        if (file_exists($file_path)) {
-            //			if($this->is_extension_allowed($file_url))/* file type is in allowed list */ 
-//			{
-            @unlink($file_path); // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_unlink
-            return true;
-            //			}
+        // Called by ajax_main() with $out, which must be returned as an array.
+        $out = is_array($file_url) ? $file_url : null;
+        if (null !== $out) {
+            $file_url = isset($_POST['file_url']) ? $_POST['file_url'] : ''; // phpcs:ignore WordPress.Security.NonceVerification.Missing, WordPress.Security.ValidatedSanitizedInput.InputNotSanitized, WordPress.Security.ValidatedSanitizedInput.MissingUnslash
         }
-        return false;
+        $deleted = false;
+        $file_name = $this->get_uploaded_import_file_name($file_url);
+        if ('' !== $file_name) {
+            $file_path = $this->get_file_path($file_name);
+            if (file_exists($file_path)) {
+                @unlink($file_path); // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_unlink
+                $deleted = true;
+            }
+        }
+        if (null === $out) {
+            return $deleted;
+        }
+        $out['status'] = $deleted;
+        return $out;
     }
 }
 new Wp_Migration_Duplicator_Import();

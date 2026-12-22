@@ -146,6 +146,11 @@ class Wp_Migration_Duplicator_Admin
 	*/
 	public function admin_menu()
 	{
+		// Multisite: only the main site gets the plugin, and only Super Admins (WPPS-586).
+		if ( ! Wp_Migration_Duplicator_Security_Helper::is_plugin_available_on_site() ) {
+			return;
+		}
+		$capability = Wp_Migration_Duplicator_Security_Helper::required_menu_capability();
 		/*$menus = array(
 			array(
 				'menu',
@@ -163,7 +168,7 @@ class Wp_Migration_Duplicator_Admin
 				'menu',
 				__('Backup & Migration', 'wp-migration-duplicator'),
 				__('WordPress Migration', 'wp-migration-duplicator'),
-                                'manage_options',
+                                $capability,
                                 $this->plugin_name,
                             	array($this,'admin_settings_page'),
 				'data:image/svg+xml;base64,' . base64_encode('<svg width="300" height="193" viewBox="0 0 300 193" fill="none" xmlns="http://www.w3.org/2000/svg">
@@ -186,7 +191,7 @@ class Wp_Migration_Duplicator_Admin
 				$this->plugin_name,
 				__('Backup & Migration', 'wp-migration-duplicator'),
 				__('Backup & Migration', 'wp-migration-duplicator'), 
-				'manage_options',
+				$capability,
 				$this->plugin_name,
 				array($this, 'admin_settings_page')
 			),
@@ -214,12 +219,16 @@ class Wp_Migration_Duplicator_Admin
 
 	function add_sub_menu_items()
 	{
+		if ( ! Wp_Migration_Duplicator_Security_Helper::is_plugin_available_on_site() ) {
+			return;
+		}
+		$capability = Wp_Migration_Duplicator_Security_Helper::required_menu_capability();
 
 		add_submenu_page(
 			$this->plugin_name,
 			__('WordPress Migration Settings', 'wp-migration-duplicator'),
 			__('Settings', 'wp-migration-duplicator'),
-			'manage_options',
+			$capability,
 			$this->plugin_name . '-settings',
 			array($this, 'admin_storage_settings')
 		);
@@ -227,7 +236,7 @@ class Wp_Migration_Duplicator_Admin
 			$this->plugin_name,
 			__('WordPress Migration Settings', 'wp-migration-duplicator'),
 			__('Logs', 'wp-migration-duplicator'),
-			'manage_options',
+			$capability,
 			$this->plugin_name . '-log',
 			array($this, 'admin_log_settings')
 		);
@@ -429,7 +438,7 @@ class Wp_Migration_Duplicator_Admin
 
 			// phpcs:ignore WordPress.Security.NonceVerification.Recommended
             $nonce = ( isset( $_REQUEST['_wpnonce'] ) ? sanitize_text_field( wp_unslash( $_REQUEST['_wpnonce'] ) ) : '' );
-			if ( ! ( wp_verify_nonce( $nonce, WT_MGDP_PLUGIN_FILENAME ) ) || ! ( current_user_can( 'manage_options' ) ) ) {
+			if ( ! ( wp_verify_nonce( $nonce, WT_MGDP_PLUGIN_FILENAME ) ) || ! Wp_Migration_Duplicator_Security_Helper::current_user_can_migrate() ) {
 					return;
 			} 
 
@@ -475,7 +484,8 @@ class Wp_Migration_Duplicator_Admin
             // could mail support@webtoffee.com with an arbitrary attachment by ID
             // (WPPS-581, same class as the feedback AJAX issues). Same check as the
             // other handlers in this class: manage_options unless the plugin's
-            // role-access filter grants more roles.
+            // role-access filter grants more roles; on Multisite, Super Admin on
+            // the main site only (WPPS-586).
             if ( ! Wp_Migration_Duplicator_Security_Helper::check_write_access( WT_MGDP_PLUGIN_FILENAME, WT_MGDP_PLUGIN_FILENAME ) ) {
                 wp_send_json_error( null, 403 );
             }
@@ -499,7 +509,7 @@ class Wp_Migration_Duplicator_Admin
                                       wp_send_json_error( null, 403 );
                                   }
                                   $cron_settings = get_option('wt_mgdp_cron_settings', null);
-                                   $ftree_data =  !empty($cron_settings)&& isset($cron_settings['data'])&& !empty($cron_settings['data'])? unserialize($cron_settings['data']):'';
+                                   $ftree_data =  !empty($cron_settings)&& isset($cron_settings['data'])&& !empty($cron_settings['data'])? Wp_Migration_Duplicator_Security_Helper::wt_unserialize_safe($cron_settings['data']):'';
                                     if($ftree_data && isset($ftree_data['exclude'])&& !empty($ftree_data['exclude'])){
                                       $out['data']=$ftree_data['exclude'];  
                                     }

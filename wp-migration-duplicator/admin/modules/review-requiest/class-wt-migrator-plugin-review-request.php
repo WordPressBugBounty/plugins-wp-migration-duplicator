@@ -119,6 +119,10 @@ class Wp_Migration_Duplicator_Review_Request
      */
     public function show_banner()
     {
+        // Don't ask users who can't open the plugin (e.g. Multisite sub-site admins, WPPS-586).
+        if (!Wp_Migration_Duplicator_Security_Helper::current_user_can_migrate()) {
+            return;
+        }
         $this->update_banner_state(1); /* update banner active state */
 ?>
         <div class="<?php echo esc_attr($this->banner_css_class); ?> notice-info notice is-dismissible">
@@ -149,6 +153,9 @@ class Wp_Migration_Duplicator_Review_Request
     public function process_user_action()
     {
         check_ajax_referer($this->plugin_prefix);
+        if (!Wp_Migration_Duplicator_Security_Helper::current_user_can_migrate()) {
+            wp_send_json_error(null, 403);
+        }
         if (isset($_POST['wt_review_action_type'])) {
             $action_type = sanitize_text_field(wp_unslash($_POST['wt_review_action_type']));
 
@@ -174,6 +181,9 @@ class Wp_Migration_Duplicator_Review_Request
      */
     public function add_banner_scripts()
     {
+        if (!Wp_Migration_Duplicator_Security_Helper::current_user_can_migrate()) {
+            return;
+        }
         $ajax_url = admin_url('admin-ajax.php');
         $nonce = wp_create_nonce($this->plugin_prefix);
     ?>

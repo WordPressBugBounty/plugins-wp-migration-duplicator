@@ -22,6 +22,18 @@ class Wp_Migration_Duplicator_Export
 	public $export_id = 0;
     public $action_modules=array('export'=>'export');
 
+	/**
+	 * Option for the export lock: the export that holds it, when it started, its last step, and
+	 * whether it is still running. Kept after release, so an export can tell a newer one started.
+	 */
+	const EXPORT_LOCK_OPTION = 'wt_mgdp_export_lock';
+
+	/**
+	 * Seconds without a step after which a running export counts as abandoned (tab closed, PHP fatal).
+	 * Filter: wt_mgdp_export_lock_timeout.
+	 */
+	const EXPORT_LOCK_TIMEOUT = 600;
+
 	public $step_list = array(
 		'start_export',
 		'export_db',
@@ -129,9 +141,19 @@ class Wp_Migration_Duplicator_Export
 			echo json_encode($out);
 			exit();
 		}
+		$is_cron  = isset($data['schedule_type']) && 'cron' === $data['schedule_type'];
+		$step_ran = false;
 		if (in_array($action, $this->ajax_action_list) && method_exists($this, $action)) {
 			$this->export_id = (isset($_POST['export_id']) ? intval($_POST['export_id']) : 0); // phpcs:ignore WordPress.Security.NonceVerification.Missing
-			$out = $this->{$action}($out);
+			// Exports share the migrator_database folder, so only one may run at a time.
+			$is_step    = in_array($action, $this->step_list, true);
+			$lock_state = $is_step ? $this->check_export_lock($action, $is_cron) : 'ok';
+			if ('ok' === $lock_state) {
+				$out      = $this->{$action}($out);
+				$step_ran = true;
+			} else {
+				$out = $this->refuse_locked_export_step($out, $lock_state);
+			}
 		} else {
 			//error
 		}
@@ -155,6 +177,9 @@ class Wp_Migration_Duplicator_Export
 				$out['sub_percent'] = 100;
 				$out['percent_label'] = '<span class="export_complete" style="color:green;display:block ">' . __('Export completed', 'wp-migration-duplicator') . '</span>';
 			}
+		}
+		if ($step_ran) {
+			$this->update_export_lock_after_step($action, $out, $is_cron);
 		}
                 if (isset($data['schedule_type']) && $data['schedule_type'] == 'cron') {//cron
                     return $out;
@@ -181,8 +206,9 @@ class Wp_Migration_Duplicator_Export
                     unlink($log_file_name);
                 }
                 // Delete all database export fragments to prevent credential exposure after an aborted export.
+                // Not while another export is running: the folder holds that export's files now.
                 $wt_mgdp_db_dir = Wp_Migration_Duplicator::$database_dir;
-                if ( is_dir( $wt_mgdp_db_dir ) ) {
+                if ( is_dir( $wt_mgdp_db_dir ) && ! $this->is_other_export_running() ) {
                     Wp_Migration_Duplicator::wt_mgt_delete_files( $wt_mgdp_db_dir );
                 }
 
@@ -191,6 +217,170 @@ class Wp_Migration_Duplicator_Export
 		Wp_Migration_Duplicator::delete_log($to_db_where_arr);
 		$out['status'] = true;
 		return $out;
+	}
+
+	/**
+	 * Check, before an export step runs, that this export may use the shared work folder.
+	 *
+	 * Every export empties and refills wp-content/migrator_database, so two exports at once corrupt
+	 * each other. A new export waits while another one holds the lock. A later step of an export
+	 * that a newer export has replaced is refused, because its files in that folder are gone.
+	 *
+	 * @since 1.6.5
+	 * @param string $action  Export step.
+	 * @param bool   $is_cron Whether a scheduled export runs this step.
+	 * @return string 'ok', 'busy' (another export is running) or 'lost' (a newer export started).
+	 */
+	private function check_export_lock( $action, $is_cron ) {
+		$lock = $this->get_export_lock();
+		if ( 'start_export' === $action ) {
+			if ( $this->is_export_lock_active( $lock ) ) {
+				return 'busy';
+			}
+			$this->save_export_lock( 0, time(), true, $is_cron ); // start_export creates the export ID.
+			return 'ok';
+		}
+		if ( $this->export_id > 0 && $this->export_id === $lock['export_id'] ) {
+			$this->save_export_lock( $this->export_id, $lock['started'], true, $is_cron );
+			return 'ok';
+		}
+		return $this->check_export_lock_for_other_export( $lock, $is_cron );
+	}
+
+	/**
+	 * Lock check for a later step of an export that does not hold the lock.
+	 *
+	 * @since 1.6.5
+	 * @param array $lock    From get_export_lock().
+	 * @param bool  $is_cron Whether a scheduled export runs this step.
+	 * @return string 'ok' or 'lost'.
+	 */
+	private function check_export_lock_for_other_export( $lock, $is_cron ) {
+		$export_log = Wp_Migration_Duplicator::get_log_by_id( $this->export_id );
+		if ( empty( $export_log ) ) {
+			return 'ok'; // Unknown export: the step reports that itself. Leave the lock alone.
+		}
+		$created_at = isset( $export_log['created_at'] ) ? (int) $export_log['created_at'] : 0;
+		if ( $this->is_export_lock_active( $lock ) || $lock['started'] > $created_at ) {
+			return 'lost';
+		}
+		// No lock yet, e.g. an export that began before this version: it takes the lock.
+		$this->save_export_lock( $this->export_id, $created_at, true, $is_cron );
+		return 'ok';
+	}
+
+	/**
+	 * After a step: store the new export's ID, and release the lock once the export finished, was
+	 * stopped, or a step failed. Cron retries a failed step, and that retry takes the lock back if
+	 * no other export started meanwhile, so a schedule that keeps failing never blocks other backups.
+	 *
+	 * @since 1.6.5
+	 * @param string $action  Export step or stop_export.
+	 * @param array  $out     Step result.
+	 * @param bool   $is_cron Whether a scheduled export ran this step.
+	 */
+	private function update_export_lock_after_step( $action, $out, $is_cron ) {
+		$lock = $this->get_export_lock();
+		if ( 'start_export' === $action && $lock['running'] && 0 === $lock['export_id'] ) {
+			$lock['export_id'] = (int) $this->export_id;
+			$this->save_export_lock( $lock['export_id'], $lock['started'], true, $is_cron );
+		}
+		$ended = empty( $out['status'] ) || ! empty( $out['finished'] ) || 'stop_export' === $action;
+		if ( $ended && $lock['export_id'] === (int) $this->export_id ) {
+			$this->save_export_lock( $lock['export_id'], $lock['started'], false, $is_cron );
+		}
+	}
+
+	/**
+	 * Response for a step the export lock did not allow.
+	 *
+	 * @since 1.6.5
+	 * @param array  $out        Default step output.
+	 * @param string $lock_state 'busy' or 'lost'.
+	 * @return array
+	 */
+	private function refuse_locked_export_step( $out, $lock_state ) {
+		$out['status'] = false;
+		if ( 'lost' === $lock_state ) {
+			$out['lock_lost'] = 1;
+			$out['msg']       = esc_html__( 'This backup was stopped because another backup was started after it. Please start it again.', 'wp-migration-duplicator' );
+			return $out;
+		}
+		$lock    = $this->get_export_lock();
+		$wait    = $this->get_export_lock_timeout() - ( time() - $lock['heartbeat'] );
+		$minutes = max( 1, (int) ceil( $wait / 60 ) );
+		// translators: %d: minutes until a backup that stopped responding no longer blocks a new one.
+		$msg        = __( 'Another backup is already running. Wait for it to finish, then try again. If it has stopped responding, you can start a new backup in %d minutes.', 'wp-migration-duplicator' );
+		$out['msg'] = esc_html( sprintf( $msg, $minutes ) );
+		return $out;
+	}
+
+	/**
+	 * The export lock, with every field present.
+	 *
+	 * @since 1.6.5
+	 * @return array export_id, started, heartbeat (timestamps) and running.
+	 */
+	private function get_export_lock() {
+		$lock = get_option( self::EXPORT_LOCK_OPTION, array() );
+		$lock = is_array( $lock ) ? $lock : array();
+		return array(
+			'export_id' => isset( $lock['export_id'] ) ? (int) $lock['export_id'] : 0,
+			'started'   => isset( $lock['started'] ) ? (int) $lock['started'] : 0,
+			'heartbeat' => isset( $lock['heartbeat'] ) ? (int) $lock['heartbeat'] : 0,
+			'running'   => ! empty( $lock['running'] ),
+		);
+	}
+
+	/**
+	 * Store the export lock, with the current time as its last activity.
+	 *
+	 * @since 1.6.5
+	 * @param int  $export_id Export holding the lock (0 while start_export creates it).
+	 * @param int  $started   When that export started.
+	 * @param bool $running   False once it finished, was stopped or failed.
+	 * @param bool $is_cron   Whether it is a scheduled export.
+	 */
+	private function save_export_lock( $export_id, $started, $running, $is_cron ) {
+		$lock = array(
+			'export_id' => (int) $export_id,
+			'started'   => (int) $started,
+			'heartbeat' => time(),
+			'running'   => (bool) $running,
+			'cron'      => (bool) $is_cron,
+		);
+		update_option( self::EXPORT_LOCK_OPTION, $lock, false );
+	}
+
+	/**
+	 * Whether the lock is held by an export that is still running and has run a step recently.
+	 *
+	 * @since 1.6.5
+	 * @param array $lock From get_export_lock().
+	 * @return bool
+	 */
+	private function is_export_lock_active( $lock ) {
+		return $lock['running'] && ( time() - $lock['heartbeat'] ) < $this->get_export_lock_timeout();
+	}
+
+	/**
+	 * @since 1.6.5
+	 * @return int Seconds, see EXPORT_LOCK_TIMEOUT.
+	 */
+	private function get_export_lock_timeout() {
+		$timeout = (int) apply_filters( 'wt_mgdp_export_lock_timeout', self::EXPORT_LOCK_TIMEOUT );
+		return $timeout > 0 ? $timeout : self::EXPORT_LOCK_TIMEOUT;
+	}
+
+	/**
+	 * Whether an export other than the current one is running.
+	 *
+	 * @since 1.6.5
+	 * @return bool
+	 */
+	private function is_other_export_running() {
+		$lock = $this->get_export_lock();
+		return $this->is_export_lock_active( $lock ) && $lock['export_id'] !== (int) $this->export_id;
 	}
         
 
@@ -205,6 +395,26 @@ class Wp_Migration_Duplicator_Export
 		$to_exclude_extensions = apply_filters('wt_mgdp_exclude_extensions', $to_exclude_extensions);
 		$to_exclude_extensions = (!is_array($to_exclude_extensions) ? array() : $to_exclude_extensions);
 		return $to_exclude_extensions;
+	}
+
+	/**
+	 * Reduce a requested local backup name to a plain file name inside the backup folder.
+	 *
+	 * The name is appended to the backup folder path, so "../uploads/x" used to write the zip into
+	 * the public uploads folder. Characters stay as before; only folder parts are removed.
+	 *
+	 * @since 1.6.5
+	 * @param string $name Requested name, without the .zip extension.
+	 * @return string File name, or '' when nothing usable is left.
+	 */
+	private static function sanitize_local_backup_name($name)
+	{
+		$name = Wp_Migration_Duplicator_Security_Helper::sanitize_item($name, 'text');
+		$name = wp_basename($name); // Splits on both / and \, and is safe for multibyte names.
+		if ('.' === $name || '..' === $name) {
+			return '';
+		}
+		return $name;
 	}
 
 	/**
@@ -381,6 +591,8 @@ class Wp_Migration_Duplicator_Export
                 $file_path = array();
                 $dir_arrr = array();
                 $exclude	=	(isset($_POST['exclude']) && is_array($_POST['exclude']) ? Wp_Migration_Duplicator_Security_Helper::sanitize_item($_POST['exclude'],'text_arr') : array()); // phpcs:ignore WordPress.Security.NonceVerification.Missing, WordPress.Security.ValidatedSanitizedInput.InputNotSanitized, WordPress.Security.ValidatedSanitizedInput.MissingUnslash
+                // Entries are relative to wp-content: no walking outside it.
+                $exclude	=	Wp_Migration_Duplicator_Security_Helper::filter_safe_relative_paths($exclude);
                 foreach ($dir_arr as $fkey => $file_name) {
                     $itteration_file_path[] = self::wt_gets_complete_file_path($file_name,$exclude);
                 }
@@ -394,14 +606,16 @@ class Wp_Migration_Duplicator_Export
                 $find = array();
 		$replace = array();  
 		$tme = time();
-                $file_name = isset($_POST['local_filename']) && !empty($_POST['local_filename'])? Wp_Migration_Duplicator_Security_Helper::sanitize_item(wp_unslash($_POST['local_filename']),'text') : ''; // phpcs:ignore WordPress.Security.NonceVerification.Missing, WordPress.Security.ValidatedSanitizedInput.InputNotSanitized
+                $file_name = isset($_POST['local_filename']) && !empty($_POST['local_filename'])? self::sanitize_local_backup_name(wp_unslash($_POST['local_filename'])) : ''; // phpcs:ignore WordPress.Security.NonceVerification.Missing, WordPress.Security.ValidatedSanitizedInput.InputNotSanitized
                 $export_option = isset($_POST['export_option']) && !empty($_POST['export_option'])? Wp_Migration_Duplicator_Security_Helper::sanitize_item(wp_unslash($_POST['export_option']),'text') : 'local'; // phpcs:ignore WordPress.Security.NonceVerification.Missing, WordPress.Security.ValidatedSanitizedInput.InputNotSanitized
 
-                $backup_file = Wp_Migration_Duplicator::$backup_dir . '/' . $file_name;
                 $i=1;
-                while(file_exists($backup_file.'.zip')){
-                 $file_name_new=$file_name." ($i)";
-                 $backup_file =$backup_file." ($i)";
+                $candidate_name = $file_name;
+                // Add " (1)", " (2)"... until the name is free, so an existing backup is never reused.
+                while('' !== $file_name
+                    && file_exists(Wp_Migration_Duplicator::$backup_dir . '/' . $candidate_name . '.zip')){
+                 $candidate_name = $file_name." ($i)";
+                 $file_name_new = $candidate_name;
                  $i++;
                 }
 				$randomstring = Wp_Migration_Duplicator_Security_Helper::generateRandomString();
@@ -1303,7 +1517,8 @@ class Wp_Migration_Duplicator_Export
             // per request (DoS), probe sizes outside wp-content via exclude[]=../..,
             // and learn the DB size (WPPS-581, same class as item 2 of the ticket).
             // Same check as this module's ajax_main(): manage_options unless the
-            // plugin's role-access filter grants more roles.
+            // plugin's role-access filter grants more roles; on Multisite, Super
+            // Admin on the main site only (WPPS-586).
             if ( ! Wp_Migration_Duplicator_Security_Helper::check_write_access( WT_MGDP_POST_TYPE, $this->module_id ) ) {
                 wp_send_json_error( null, 403 );
             }
@@ -1312,6 +1527,8 @@ class Wp_Migration_Duplicator_Export
             $total_size=0;
                 $to_exclude_items	=	$this->get_exclude_items();
 		$exclude	=	(isset($_POST['data']['exclude']) && is_array($_POST['data']['exclude']) ? Wp_Migration_Duplicator_Security_Helper::sanitize_item($_POST['data']['exclude'],'text_arr') : array()); // phpcs:ignore WordPress.Security.NonceVerification.Missing, WordPress.Security.ValidatedSanitizedInput.InputNotSanitized, WordPress.Security.ValidatedSanitizedInput.MissingUnslash
+		// Entries are relative to wp-content; refuse ../ so sizes outside it can't be probed.
+		$exclude	=	Wp_Migration_Duplicator_Security_Helper::filter_safe_relative_paths($exclude);
                 $content	=	(isset($_POST['data']['content']) && !empty($_POST['data']['content']) ? Wp_Migration_Duplicator_Security_Helper::sanitize_item($_POST['data']['content'],'text') : ''); // phpcs:ignore WordPress.Security.NonceVerification.Missing, WordPress.Security.ValidatedSanitizedInput.InputNotSanitized, WordPress.Security.ValidatedSanitizedInput.MissingUnslash
                 $to_exclude_items	= array_unique(array_merge($to_exclude_items, $exclude));
                  foreach ($to_exclude_items as $fkey => $file_name) {
@@ -1356,7 +1573,7 @@ class Wp_Migration_Duplicator_Export
 	public function wt_save_settings($out)
 	{   
 		$nonce = ( isset( $_REQUEST['_wpnonce'] ) ? sanitize_text_field( wp_unslash( $_REQUEST['_wpnonce'] ) ) : '' );
-			if ( ! ( wp_verify_nonce( $nonce, $this->module_id ) ) || ! ( current_user_can( 'manage_options' ) ) ) {
+			if ( ! ( wp_verify_nonce( $nonce, $this->module_id ) ) || ! Wp_Migration_Duplicator_Security_Helper::current_user_can_migrate() ) {
 					return;
 			}   
 
@@ -1383,7 +1600,7 @@ class Wp_Migration_Duplicator_Export
 	{     
 			
 			$nonce = ( isset( $_REQUEST['_wpnonce'] ) ? sanitize_text_field( wp_unslash( $_REQUEST['_wpnonce'] ) ) : '' );
-			if ( ! ( wp_verify_nonce( $nonce, $this->module_id ) ) || ! ( current_user_can( 'manage_options' ) ) ) {
+			if ( ! ( wp_verify_nonce( $nonce, $this->module_id ) ) || ! Wp_Migration_Duplicator_Security_Helper::current_user_can_migrate() ) {
 					return;
 			}
 
@@ -1404,7 +1621,7 @@ class Wp_Migration_Duplicator_Export
 	public function save_schedule($out)
 	{  
 		$nonce = ( isset( $_REQUEST['_wpnonce'] ) ? sanitize_text_field( wp_unslash( $_REQUEST['_wpnonce'] ) ) : '' );
-			if ( ! ( wp_verify_nonce( $nonce, $this->module_id ) ) || ! ( current_user_can( 'manage_options' ) ) ) {
+			if ( ! ( wp_verify_nonce( $nonce, $this->module_id ) ) || ! Wp_Migration_Duplicator_Security_Helper::current_user_can_migrate() ) {
 					return;
 			} 
 
@@ -1556,6 +1773,13 @@ class Wp_Migration_Duplicator_Export
 	*/
 	public function schedule_cron()
 	{		
+		// Multisite sub-sites can't run scheduled backups (WPPS-586): a backup holds the whole network.
+		// Drop any schedule saved before 1.6.4. is_cron_scheduled() then returns 0, so the loop below
+		// clears the event too.
+		if ( ! Wp_Migration_Duplicator_Security_Helper::is_plugin_available_on_site()
+			&& false !== get_option( 'wt_mgdp_cron_settings', false ) ) {
+			delete_option( 'wt_mgdp_cron_settings' );
+		}
 		foreach ($this->action_modules as $key => $value) 
 		{
 			if($this->is_cron_scheduled($key)) /* cron exists */
@@ -1580,6 +1804,9 @@ class Wp_Migration_Duplicator_Export
 	*/
 	private function is_cron_scheduled($action_type='')
 	{
+		if ( ! Wp_Migration_Duplicator_Security_Helper::is_plugin_available_on_site() ) {
+			return 0;
+		}
                   $cron_count=0;
                   $cron_settings = get_option('wt_mgdp_cron_settings', null);
                   if(isset($cron_settings['start_time']) && !empty($cron_settings['start_time'])){
@@ -1645,6 +1872,10 @@ class Wp_Migration_Duplicator_Export
 		{
 			return '';
 		}
+		// Cron runs with no user, so capability checks never apply here. Sub-sites must not run it (WPPS-586).
+		if ( ! Wp_Migration_Duplicator_Security_Helper::is_plugin_available_on_site() ) {
+			return '';
+		}
 
 		/* modules associated with action types */
 		$action_modules=$this->action_modules;
@@ -1673,12 +1904,26 @@ class Wp_Migration_Duplicator_Export
 
 			foreach($cron_list as $cron_listv) 
 			{
-                                $out['data'] = unserialize($cron_listv['data']);
+                                // Class-safe parser: the option can be planted (e.g. by a database restore), and
+                                // native unserialize() would instantiate any class named in it.
+                                $out['data'] = Wp_Migration_Duplicator_Security_Helper::wt_unserialize_safe(
+                                    $cron_listv['data']
+                                );
+                                if (!is_array($out['data'])) {
+                                    Webtoffe_logger::write_log(
+                                        'Export',
+                                        'Scheduled backup skipped: its saved settings could not be read.'
+                                    );
+                                    continue;
+                                }
                                 $out['details']  = $cron_list;
                                 $out['schedule_type']  = 'cron';
                                 
                                   $new_out = $this->ajax_main($out);
-                                
+                                if (!empty($new_out['lock_lost'])) {
+                                    $this->restart_cron_export($cron_listv, $out['data']);
+                                    continue;
+                                }
 
                                 if($new_out['status']== 1)  {
                                     $out['data']['export_id'] = $new_out['export_id'];
@@ -1712,6 +1957,34 @@ class Wp_Migration_Duplicator_Export
 			}
 		}
 	}
+	/**
+	 * Start a scheduled export again from the beginning, on the next cron run.
+	 *
+	 * Used when a newer export started while this one was paused between cron runs: that export
+	 * emptied the shared migrator_database folder, so this one can't be completed. The next run
+	 * waits until the other export has released the lock.
+	 *
+	 * @since 1.6.5
+	 * @param array $cron_listv Saved schedule (wt_mgdp_cron_settings).
+	 * @param array $form_data  The schedule's export settings.
+	 */
+	private function restart_cron_export( $cron_listv, $form_data ) {
+		Webtoffe_logger::write_log(
+			'Export',
+			'Scheduled backup restarted: another backup was started while it was running.'
+		);
+		$restart = array(
+			'export_id'  => '0',
+			'sub_action' => 'start_export',
+			'offset'     => '0',
+			'limit'      => '1',
+			't_offset'   => '0',
+			't_limit'    => '10000',
+		);
+		$cron_listv['data'] = maybe_serialize( array_merge( $form_data, $restart ) );
+		update_option( 'wt_mgdp_cron_settings', $cron_listv );
+	}
+
              /**
 	*	Prepare for next cron (Not batch)
 	*	@param array $update_data data to be updated in cron table
@@ -1725,7 +1998,7 @@ class Wp_Migration_Duplicator_Export
 		$cron_listv['status']=self::$status_arr['finished']; //waiting for next run
 		$cron_listv['next_offset']=0; //reset the offset
 		//add next start time based on interval type
-		$cron_data=maybe_unserialize($cron_listv['cron_data']);
+		$cron_data=Wp_Migration_Duplicator_Security_Helper::wt_unserialize_safe($cron_listv['cron_data']);
 		$prev_start_time=$cron_listv['start_time'];
 		$cron_listv['start_time']=self::prepare_start_time($cron_data, $prev_start_time);
                 $cron_listv['last_run']= $prev_start_time;

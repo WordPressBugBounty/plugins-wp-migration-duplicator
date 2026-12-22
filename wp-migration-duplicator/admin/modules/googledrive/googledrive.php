@@ -206,7 +206,11 @@ if (!class_exists('Wp_Migration_Google_Drive')) {
                             }
                             fclose($handle); // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose
                             $out['status']  = true;
-                            wp_delete_file($out['backup_file']);
+                            // Delete the local copy by its path ($out['backup_file'] is the download URL), and only
+                            // once Google Drive has returned the uploaded file.
+                            if (false !== $result) {
+                                wp_delete_file($backup_file);
+                            }
                             $out['msg']     =  __('Successfully uploaded !!', 'wp-migration-duplicator');
                             Webtoffe_logger::write_log( 'Export','Zip File Successfully uploaded !! ' );
                                      
@@ -252,6 +256,10 @@ if (!class_exists('Wp_Migration_Google_Drive')) {
         {      
             if (isset($_POST['wt_authenticate_google_form'])) {
                 check_admin_referer($this->module_id,'_google_drive_auth');
+                // Runs on wp_loaded, so check the capability here too (WPPS-586).
+                if (!is_admin() || !Wp_Migration_Duplicator_Security_Helper::current_user_can_migrate()) {
+                    return;
+                }
                 $client_id      = Wp_Migration_Duplicator_Security_Helper::sanitize_item(((isset($_POST['wt_google_client_id'])) ? wp_unslash($_POST['wt_google_client_id']) : '')); // phpcs:ignore WordPress.Security.NonceVerification.Missing, WordPress.Security.ValidatedSanitizedInput.InputNotSanitized
                 $client_secret  = Wp_Migration_Duplicator_Security_Helper::sanitize_item(((isset($_POST['wt_google_client_secret'])) ? wp_unslash($_POST['wt_google_client_secret']) : '')); // phpcs:ignore WordPress.Security.NonceVerification.Missing, WordPress.Security.ValidatedSanitizedInput.InputNotSanitized
                 $instance_id = $this->create_instance();
@@ -300,30 +308,34 @@ if (!class_exists('Wp_Migration_Google_Drive')) {
         function authenticate_cloud()
         {       
             if (isset( $_GET['code'] ) && isset( $_GET['state'])) { // phpcs:ignore WordPress.Security.NonceVerification.Recommended
+                // OAuth callback. This runs on wp_loaded for every request, so accept it only from a user who
+                // may use the plugin, in wp-admin, with the state this site issued, and check all of that
+                // before contacting Google (WPPS-586).
+                if (!is_admin() || !Wp_Migration_Duplicator_Security_Helper::current_user_can_migrate()) {
+                    return false;
+                }
+                $state = sanitize_text_field(wp_unslash($_GET['state'])); // phpcs:ignore WordPress.Security.NonceVerification.Recommended
+                $expected_state = $this->get_last_instance_id();
+                if (!is_string($expected_state) || '' === $expected_state || !hash_equals($expected_state, $state)) {
+                    return false;
+                }
+                // The state is single-use.
+                delete_transient('_wt_migrator_' . $this->module_id . 'instance');
+
                 $client = $this->get_client();
                 if( !$client) {
                     return false;
                 }
                 $code = sanitize_text_field(wp_unslash($_GET['code'])); // phpcs:ignore WordPress.Security.NonceVerification.Recommended
-                $state =  sanitize_text_field(wp_unslash($_GET['state'])); // phpcs:ignore WordPress.Security.NonceVerification.Recommended
                 $token = $client->fetchAccessTokenWithAuthCode( $code );
                 $access_token = ( isset( $token['access_token'] ) ? $token : '' );
                 if( '' !== $access_token ) {
-                    $state = ( isset( $state ) ? $state : '' );
-                    if( '' !== $state ) {
-                        if( !empty( $state )) {
-                            $tmp_token = $state;
-                            if( $tmp_token === $this->get_last_instance_id() ) {
-
-                                $options = Wp_Migration_Duplicator::get_webtoffee_migrator_option();
-                                $options[self::$accesstoken_key] = $access_token;
-                                $this->accesstoken = $access_token;
-                                $client->setAccessToken( $access_token);
-                                $this->client = $client;
-                                Wp_Migration_Duplicator::update_webtoffee_migrator_option($options );
-                            }
-                        }
-                    }
+                    $options = Wp_Migration_Duplicator::get_webtoffee_migrator_option();
+                    $options[self::$accesstoken_key] = $access_token;
+                    $this->accesstoken = $access_token;
+                    $client->setAccessToken( $access_token);
+                    $this->client = $client;
+                    Wp_Migration_Duplicator::update_webtoffee_migrator_option($options );
                 }
             }
         }
@@ -630,7 +642,7 @@ if (!class_exists('Wp_Migration_Google_Drive')) {
             <div class="wt-migrator-cloud-storage-info child-form-item child-wt_mgdb_export_option wt_mgdb_export_option_googledrive_schedule time_class" style="display:none">
                 <?php
                 $cron_settings = get_option('wt_mgdp_cron_settings', null);
-                $gdrive_settings = isset($cron_settings['data']) && !empty($cron_settings['data']) ? unserialize($cron_settings['data']):'';
+                $gdrive_settings = isset($cron_settings['data']) && !empty($cron_settings['data']) ? Wp_Migration_Duplicator_Security_Helper::wt_unserialize_safe($cron_settings['data']):'';
                 $file_name = isset($gdrive_settings['google_drive_file_name']) && !empty($gdrive_settings['google_drive_file_name']) ? $gdrive_settings['google_drive_file_name']:'';
                 $url = admin_url('admin.php?page=wp-migration-duplicator-settings#wt-googledrive');
                 ?>

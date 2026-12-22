@@ -161,11 +161,17 @@ if (!class_exists('Wp_Migration_Duplicator_Security_Helper')) {
 		/**
 		 * 	Checks if user role has access
 		 *
-		 *	@param string $plugin_id unique plugin id. Note: This id is used as an identifier in filter name so please use characters allowed in filters 
+		 *	On Multisite the role-access filter is not applied: only a Super Admin on the main
+		 *	site has access (see is_network_migration_allowed(), WPPS-586).
+		 *
+		 *	@param string $plugin_id unique plugin id. Note: This id is used as an identifier in filter name so please use characters allowed in filters
 		 *	@return boolean if user allowed or not
 		 */
 		public static function check_role_access($plugin_id)
 		{
+			if ( is_multisite() ) {
+				return self::is_network_migration_allowed();
+			}
 			$roles = array('manage_options');
 			$roles = apply_filters('wt_' . $plugin_id . '_alter_role_access', $roles); //dynamic filter based on plugin id to alter roles 
 			$roles = (!is_array($roles) ? array() : $roles);
@@ -179,6 +185,199 @@ if (!class_exists('Wp_Migration_Duplicator_Security_Helper')) {
 				}
 			}
 			return $is_allowed;
+		}
+
+		/**
+		 * Whether the current user may use backup, restore and migration.
+		 *
+		 * Use this instead of current_user_can( 'manage_options' ) so the Multisite rule applies
+		 * everywhere. Single site behaviour is unchanged: manage_options.
+		 *
+		 * @since 1.6.4
+		 * @return bool
+		 */
+		public static function current_user_can_migrate() {
+			if ( is_multisite() ) {
+				return self::is_network_migration_allowed();
+			}
+			return current_user_can( 'manage_options' );
+		}
+
+		/**
+		 * Multisite access rule: Super Admin, on the main site only (WPPS-586).
+		 *
+		 * A backup holds every table in the database and the whole shared wp-content folder, and a
+		 * restore writes both back, so a sub-site administrator must never reach it. Restore also maps
+		 * table prefixes correctly only on the main site, which is why Super Admins are limited to it.
+		 *
+		 * @since 1.6.4
+		 * @return bool
+		 */
+		public static function is_network_migration_allowed() {
+			return is_super_admin() && is_main_site();
+		}
+
+		/**
+		 * Whether the plugin's admin pages, schedules and upgrade routines belong on the current site.
+		 *
+		 * @since 1.6.4
+		 * @return bool False on Multisite sub-sites.
+		 */
+		public static function is_plugin_available_on_site() {
+			return ! is_multisite() || is_main_site();
+		}
+
+		/**
+		 * Capability for the plugin's admin menus. Sub-site administrators lack manage_network_options;
+		 * Super Admins pass every capability.
+		 *
+		 * @since 1.6.4
+		 * @return string
+		 */
+		public static function required_menu_capability() {
+			return is_multisite() ? 'manage_network_options' : 'manage_options';
+		}
+
+		/**
+		 * Whether a path from a request stays inside the folder it is appended to.
+		 *
+		 * Refuses absolute paths, drive letters, stream wrappers, NUL bytes and any ".." segment, so an
+		 * entry such as exclude[]=../../wp-includes cannot point outside wp-content. Only whole ".."
+		 * segments are refused, so names like "..hidden" still pass.
+		 *
+		 * @since 1.6.5
+		 * @param mixed $path Path relative to a base folder.
+		 * @return bool
+		 */
+		public static function is_safe_relative_path( $path ) {
+			if ( ! is_string( $path ) || '' === $path || false !== strpos( $path, "\0" ) ) {
+				return false;
+			}
+			$path = str_replace( '\\', '/', $path );
+			if ( '/' === $path[0] || preg_match( '#^[A-Za-z]:|^[A-Za-z][A-Za-z0-9+.-]*://#', $path ) ) {
+				return false;
+			}
+			return ! preg_match( '#(?:^|/)\.\.(?:/|$)#', $path );
+		}
+
+		/**
+		 * Whether a value is a plain host name or IP address, with no scheme, user, port or path.
+		 *
+		 * @since 1.6.5
+		 * @param mixed $host Host from a request or a saved FTP profile.
+		 * @return bool
+		 */
+		public static function is_valid_remote_host_name( $host ) {
+			if ( ! is_string( $host ) || '' === $host || strlen( $host ) > 253 ) {
+				return false;
+			}
+			if ( false !== filter_var( trim( $host, '[]' ), FILTER_VALIDATE_IP ) ) {
+				return true;
+			}
+			$label = '[A-Za-z0-9_][A-Za-z0-9_-]{0,62}';
+			return (bool) preg_match( '/^' . $label . '(?:\.' . $label . ')*\.?$/', $host );
+		}
+
+		/**
+		 * Whether an FTP or SFTP connection may be opened to a host and port given in a request.
+		 *
+		 * The connection test and the FTP profile form connect wherever they are told to, which lets
+		 * them probe the server's own network (SSRF, port scanning). Loopback, link-local (including
+		 * cloud metadata at 169.254.169.254), unspecified, multicast and reserved addresses are refused
+		 * after resolving the name. Private LAN ranges stay allowed, since backing up to a NAS is a
+		 * normal setup. Use the wt_mgdp_allow_remote_host filter to allow a refused host, for example
+		 * an FTP server on localhost.
+		 *
+		 * @since 1.6.5
+		 * @param mixed $host Host name or IP address.
+		 * @param mixed $port Port number.
+		 * @return bool
+		 */
+		public static function is_allowed_remote_host( $host, $port ) {
+			$host = is_string( $host ) ? trim( $host ) : '';
+			$is_number = is_int( $port ) || ( is_string( $port ) && preg_match( '/^\d{1,5}$/', $port ) );
+			$port      = $is_number ? (int) $port : 0;
+			if ( ! self::is_valid_remote_host_name( $host ) || $port < 1 || $port > 65535 ) {
+				return false;
+			}
+			$ips     = self::resolve_remote_host( $host );
+			$allowed = ! empty( $ips );
+			foreach ( $ips as $ip ) {
+				if ( ! self::is_routable_ip( $ip ) ) {
+					$allowed = false;
+					break;
+				}
+			}
+			return (bool) apply_filters( 'wt_mgdp_allow_remote_host', $allowed, $host, $port, $ips );
+		}
+
+		/**
+		 * IP addresses a host name points to (IPv4 and IPv6), or the address itself.
+		 *
+		 * @since 1.6.5
+		 * @param string $host Host name or IP address.
+		 * @return array
+		 */
+		private static function resolve_remote_host( $host ) {
+			$literal = trim( $host, '[]' );
+			if ( false !== filter_var( $literal, FILTER_VALIDATE_IP ) ) {
+				return array( $literal );
+			}
+			$ips = gethostbynamel( $host );
+			$ips = is_array( $ips ) ? $ips : array();
+			if ( function_exists( 'dns_get_record' ) ) {
+				$records = @dns_get_record( $host, DNS_AAAA ); // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged
+				foreach ( is_array( $records ) ? $records : array() as $record ) {
+					if ( isset( $record['ipv6'] ) ) {
+						$ips[] = $record['ipv6'];
+					}
+				}
+			}
+			return $ips;
+		}
+
+		/**
+		 * Whether an address is one the plugin may connect to: public or private LAN, but not loopback,
+		 * link-local, unspecified, multicast or reserved.
+		 *
+		 * @since 1.6.5
+		 * @param string $ip IPv4 or IPv6 address.
+		 * @return bool
+		 */
+		private static function is_routable_ip( $ip ) {
+			if ( false !== filter_var( $ip, FILTER_VALIDATE_IP, FILTER_FLAG_IPV6 ) ) {
+				$bin = inet_pton( $ip );
+				if ( false === $bin ) {
+					return false;
+				}
+				// IPv4-mapped (::ffff:a.b.c.d): judge the IPv4 address.
+				if ( 0 === strpos( $bin, str_repeat( "\0", 10 ) . "\xff\xff" ) ) {
+					return self::is_routable_ip( inet_ntop( substr( $bin, 12 ) ) );
+				}
+				$first = ord( $bin[0] );
+				return ! ( inet_pton( '::' ) === $bin || inet_pton( '::1' ) === $bin
+					|| 0xff === $first || ( 0xfe === $first && 0x80 === ( ord( $bin[1] ) & 0xc0 ) ) );
+			}
+			if ( false === filter_var( $ip, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4 ) ) {
+				return false;
+			}
+			$octets = array_map( 'intval', explode( '.', $ip ) );
+			return ! ( 0 === $octets[0] || 127 === $octets[0] || $octets[0] >= 224
+				|| ( 169 === $octets[0] && 254 === $octets[1] ) );
+		}
+
+		/**
+		 * Keep only the entries of a request list that are safe relative paths.
+		 *
+		 * @since 1.6.5
+		 * @param mixed $paths List of paths relative to a base folder.
+		 * @return array Safe entries, re-indexed.
+		 */
+		public static function filter_safe_relative_paths( $paths ) {
+			if ( ! is_array( $paths ) ) {
+				return array();
+			}
+			return array_values( array_filter( $paths, array( __CLASS__, 'is_safe_relative_path' ) ) );
 		}
 
 		public static function wt_mgdp_allowed_screens()
